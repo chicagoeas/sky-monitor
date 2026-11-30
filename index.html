@@ -6745,6 +6745,7 @@
         // Prevent the previous location's TWC forecast from driving the score
         // while the new daily forecast is loading.
         window.twcForecastData = null;
+        window._twcRenderedKey = '';
         twcMaxFeelsLike = null;
         var _outdoorBox = document.getElementById('outdoor-score-box');
         if (_outdoorBox) _outdoorBox.style.display = 'none';
@@ -7707,6 +7708,26 @@
             clearTimeout(timer);
             if (parentSignal) parentSignal.removeEventListener('abort', forwardAbort);
         });
+    }
+
+    // Retries a request on network errors, timeouts, 429 and 5xx responses.
+    // Used for feeds that are reliable but occasionally drop a single request.
+    async function _weatherFetchRetry(url, options, timeouts) {
+        timeouts = timeouts && timeouts.length ? timeouts : [9000, 12000, 15000];
+        var lastError = null;
+        for (var i = 0; i < timeouts.length; i++) {
+            if (i > 0) await new Promise(function(r) { setTimeout(r, 1200 * i * i + 800); });
+            try {
+                var res = await _weatherFetch(url, options, timeouts[i]);
+                if (res.ok) return res;
+                lastError = new Error('HTTP ' + res.status);
+                if (res.status < 500 && res.status !== 429 && res.status !== 408) return res;
+            } catch (e) {
+                lastError = e;
+                if (options && options.signal && options.signal.aborted) throw e;
+            }
+        }
+        throw lastError || new Error('Request failed');
     }
 
     async function fetchWUMulti(latP, lonP, signal) {
@@ -15343,8 +15364,8 @@
         } catch (e) {}
 
         if (_wpcMpdRequest) return _wpcMpdRequest;
-        _wpcMpdRequest = _weatherFetch(WEATHER_WORKER_URL + '/api/weather/mpd?lat=' +
-            encodeURIComponent(lat) + '&lon=' + encodeURIComponent(lon), undefined, 9000)
+        _wpcMpdRequest = _weatherFetchRetry(WEATHER_WORKER_URL + '/api/weather/mpd?lat=' +
+            encodeURIComponent(lat) + '&lon=' + encodeURIComponent(lon), undefined)
             .then(function(res) {
                 if (!res.ok) throw new Error('WPC MPD Worker ' + res.status);
                 return res.json();
@@ -15374,7 +15395,7 @@
         let riskHtml = ''; let hasRisk = false;
         async function checkArcGIS(url) {
             try {
-                const res = await _weatherFetch(url, undefined, 9000); if (!res.ok) return null;
+                const res = await _weatherFetchRetry(url, undefined); if (!res.ok) return null;
                 const data = await res.json();
                 if (data && data.features && data.features.length > 0) return data.features[0].attributes;
             } catch(e) {}
@@ -15543,7 +15564,7 @@
     // loaded. That used to leave the error message up until a full reload.
     // Now the forecast is retried right away, then again in the background,
     // and the message offers a Try again button.
-    const TWC_RECOVERY_DELAYS_MS = [5000, 15000, 45000, 120000];
+    const TWC_RECOVERY_DELAYS_MS = [1500, 3000, 5000, 8000, 12000, 20000];
     let _twcRecoveryTimer = null;
     let _twcRecoveryAttempt = 0;
     let _twcRecoveryTarget = null;
@@ -15566,9 +15587,8 @@
         var key = reqLat + ',' + reqLon;
         if (_twcRetryRequest && _twcRetryRequest.key === key) return _twcRetryRequest.promise;
         var promise = _weatherFetch(WEATHER_WORKER_URL + '/api/weather/enrichment?lat=' +
-            encodeURIComponent(reqLat) + '&lon=' + encodeURIComponent(reqLon) + '&retry=twc', {
-                signal: window._weatherRequestController ? window._weatherRequestController.signal : undefined
-            }, 12000).then(function(res) {
+            encodeURIComponent(reqLat) + '&lon=' + encodeURIComponent(reqLon) + '&retry=twc&_=' + Date.now(),
+            undefined, 15000).then(function(res) {
                 if (!res.ok) throw new Error('TWC forecast retry ' + res.status);
                 return res.json();
             }).then(function(payload) {
@@ -15598,6 +15618,11 @@
     function _showTWCForecastUnavailable(retrying) {
         var container = document.getElementById('twc-daily-forecast');
         if (!container) return;
+        // Keep a forecast already on screen; otherwise show a loading state.
+        // The forecast keeps retrying until it loads.
+        if (window._twcRenderedKey && container.querySelector('*')) return;
+        container.textContent = 'Loading daily forecast\u2026';
+        return;
         var wrap = document.createElement('div');
         wrap.style.cssText = 'display:flex; flex-direction:column; align-items:flex-start; gap:8px; white-space:normal;';
         var message = document.createElement('div');
@@ -15616,6 +15641,7 @@
 
     function _applyTWCForecast(d) {
         renderTWCForecast(d);
+        window._twcRenderedKey = lat + ',' + lon;
         // Only cache the fields actually used by renderTWCForecast / openTWCDetailModal
         var _dp = d.daypart && d.daypart[0];
         var _slimTwc = {
@@ -15672,12 +15698,8 @@
         _twcRecoveryTarget = target;
         if (_twcRecoveryTimer !== null) clearTimeout(_twcRecoveryTimer);
         _twcRecoveryTimer = null;
-        if (_twcRecoveryAttempt >= TWC_RECOVERY_DELAYS_MS.length) {
-            _showTWCForecastUnavailable(false);
-            return;
-        }
         _showTWCForecastUnavailable(true);
-        var delay = TWC_RECOVERY_DELAYS_MS[_twcRecoveryAttempt++];
+        var delay = TWC_RECOVERY_DELAYS_MS[Math.min(_twcRecoveryAttempt++, TWC_RECOVERY_DELAYS_MS.length - 1)];
         _twcRecoveryTimer = setTimeout(function() {
             _twcRecoveryTimer = null;
             _runTWCRecovery();
@@ -15731,6 +15753,47 @@
         setTimeout(_resumeTWCRecoveryIfWaiting, 1500);
     });
 
+    // Daily forecast watchdog: whatever happens to an individual load
+    // (superseded, aborted, empty enrichment), keep fetching until the
+    // forecast for the current location is on screen.
+    var _twcWatchdogBusy = false;
+    var _twcWatchdogNext = 0;
+    var _twcWatchdogFails = 0;
+    var _twcWatchdogKey = '';
+    function _twcEnsureLoaded() {
+        if (_twcWatchdogBusy || _isOffline || document.visibilityState === 'hidden') return;
+        if (lat == null || lon == null || !isFinite(Number(lat)) || !isFinite(Number(lon))) return;
+        var key = lat + ',' + lon;
+        var container = document.getElementById('twc-daily-forecast');
+        if (!container) return;
+        var rendered = window._twcRenderedKey === key && window.twcForecastData &&
+            container.children.length > 0;
+        if (rendered) { _twcWatchdogFails = 0; return; }
+        if (_twcWatchdogKey !== key) { _twcWatchdogKey = key; _twcWatchdogFails = 0; _twcWatchdogNext = Date.now() + 6000; }
+        if (Date.now() < _twcWatchdogNext) return;
+        if (!container.children.length && !container.textContent.trim()) {
+            container.textContent = 'Loading daily forecast\u2026';
+        }
+        _twcWatchdogBusy = true;
+        var cached = window._fastProviderData && window._fastProviderData.twc;
+        var p = (_twcForecastLooksUsable(cached) && window._fastProviderKey === key)
+            ? Promise.resolve(cached) : _fetchTWCForecastRetry();
+        p.then(function(data) {
+            if (data && key === lat + ',' + lon) {
+                try { _cancelTWCRecovery(); _applyTWCForecast(data); _twcWatchdogFails = 0; return; }
+                catch (e) { console.warn('[SkyMonitor] Daily forecast render failed:', e); }
+            }
+            _twcWatchdogFails++;
+            _twcWatchdogNext = Date.now() + Math.min(20000, 2000 * _twcWatchdogFails);
+        }).catch(function() {
+            _twcWatchdogFails++;
+            _twcWatchdogNext = Date.now() + Math.min(20000, 2000 * _twcWatchdogFails);
+        }).finally(function() { _twcWatchdogBusy = false; });
+    }
+    setInterval(_twcEnsureLoaded, 2000);
+    document.addEventListener('visibilitychange', function() { _twcWatchdogNext = 0; setTimeout(_twcEnsureLoaded, 300); });
+    window.addEventListener('online', function() { _twcWatchdogNext = 0; setTimeout(_twcEnsureLoaded, 1500); });
+
     // ——— TWC FORECAST (v1.0.4: removed windPhrase/precipType/thunderCat; added swipe) ———
     async function fetchTWCForecast() {
         var target = { generation: weatherLoadGeneration, lat: lat, lon: lon };
@@ -15746,6 +15809,7 @@
             }
             if (!_twcTargetIsCurrent(target)) return;
             if (!d) throw new Error('TWC data not included in enrichment response');
+            window._fastProviderKey = target.lat + ',' + target.lon;
             _applyTWCForecast(d);
         } catch(e) {
             if (!_twcTargetIsCurrent(target)) return;
@@ -16688,8 +16752,9 @@
         window.twcForecastData = data;
         const cont = document.getElementById('twc-daily-forecast'); cont.innerHTML = '';
         if (!data || !Array.isArray(data.dayOfWeek) || !data.dayOfWeek.length || !data.daypart || !Array.isArray(data.daypart[0].iconCode)) {
-            cont.textContent =
-                'Daily forecast data is temporarily unavailable. Please try again later. (Code: WX-503-UNAVAILABLE)';
+            cont.textContent = 'Loading daily forecast\u2026';
+            window._twcRenderedKey = '';
+            if (typeof _twcEnsureLoaded === 'function') { _twcWatchdogNext = 0; setTimeout(_twcEnsureLoaded, 500); }
             return;
         }
         const daypart = data.daypart[0];
@@ -28114,11 +28179,14 @@
         const wpcUrl = WEATHER_WORKER_URL + '/api/weather/mpd?bbox=' +
             encodeURIComponent(extent.map(function(value) { return value.toFixed(4); }).join(','));
 
-        const spcRequest = _weatherFetch(spcUrl, undefined, 9000)
+        let mdFetchFailed = false;
+        const spcRequest = _weatherFetchRetry(spcUrl, undefined)
             .then(function(response) {
-                return response.ok ? response.json() : null;
+                if (!response.ok) throw new Error('SPC MD ' + response.status);
+                return response.json();
             })
             .then(function(payload) {
+                if (!payload || payload.error || !Array.isArray(payload.features)) throw new Error('SPC MD bad payload');
                 return Array.isArray(payload && payload.features)
                     ? payload.features.filter(function(feature) {
                         return feature && feature.geometry &&
@@ -28126,21 +28194,35 @@
                     })
                     : [];
             })
-            .catch(function() { return []; });
-        const wpcRequest = _weatherFetch(wpcUrl, undefined, 9000)
+            .catch(function() { mdFetchFailed = true; return null; });
+        const wpcRequest = _weatherFetchRetry(wpcUrl, undefined)
             .then(function(response) {
-                return response.ok ? response.json() : null;
+                if (!response.ok) throw new Error('WPC MPD ' + response.status);
+                return response.json();
             })
             .then(function(payload) {
-                return Array.isArray(payload && payload.mpds) ? payload.mpds : [];
+                if (!payload || !Array.isArray(payload.mpds)) throw new Error('WPC MPD bad payload');
+                return payload.mpds;
             })
-            .catch(function() { return []; });
+            .catch(function() { mdFetchFailed = true; return null; });
 
         const request = { key: key, promise: null };
         request.promise = Promise.all([spcRequest, wpcRequest])
             .then(function(results) {
-                const data = { spcFeatures: results[0], wpcMpds: results[1] };
-                if (spcWpcMdsMapRequest === request) {
+                // A failed feed falls back to the last good result for it
+                // (expired items are filtered at render) and is not cached,
+                // so the next load tries again instead of showing nothing.
+                const last = window._spcWpcMdsLastGood || { spcFeatures: [], wpcMpds: [] };
+                const data = {
+                    spcFeatures: results[0] || last.spcFeatures || [],
+                    wpcMpds: results[1] || last.wpcMpds || [],
+                    partial: mdFetchFailed
+                };
+                window._spcWpcMdsLastGood = {
+                    spcFeatures: results[0] || last.spcFeatures || [],
+                    wpcMpds: results[1] || last.wpcMpds || []
+                };
+                if (spcWpcMdsMapRequest === request && !mdFetchFailed) {
                     spcWpcMdsMapCache = { key: key, ts: Date.now(), data: data };
                 }
                 return data;
@@ -28348,9 +28430,9 @@
                 if (entry.provider === 'WPC' && entry.discussionNumber) {
                     const detailUrl = WEATHER_WORKER_URL + '/api/weather/mpd?id=' +
                         encodeURIComponent(entry.discussionNumber);
-                    const response = await _weatherFetch(detailUrl, {
+                    const response = await _weatherFetchRetry(detailUrl, {
                         cache: 'no-store'
-                    }, 9000);
+                    });
                     if (!response.ok) throw new Error('WPC discussion ' + response.status);
                     const product = await response.json();
                     officialText = String(product && product.discussionText || '').trim();
@@ -28358,9 +28440,9 @@
                     if (product && product.issued) entry.issued = product.issued;
                     if (product && product.validWindow) entry.validWindow = product.validWindow;
                 } else {
-                    const response = await _weatherFetch(entry.officialUrl, {
+                    const response = await _weatherFetchRetry(entry.officialUrl, {
                         cache: 'no-store'
-                    }, 9000);
+                    });
                     if (!response.ok) throw new Error('Official discussion ' + response.status);
                     const html = await response.text();
                     officialText = reportingDiscussionTextFromHtml(html);
@@ -28375,9 +28457,15 @@
                     throw new Error('Official discussion text is unavailable');
                 }
             } catch (error) {
-                entry.discussionUnavailable = entry.provider === 'WPC'
-                    ? 'The official WPC discussion text is temporarily unavailable.'
-                    : 'The official discussion text is temporarily unavailable.';
+                // Keep showing the loading text and try again shortly.
+                entry.discussionUnavailable = '';
+                entry._detailRetries = (entry._detailRetries || 0) + 1;
+                setTimeout(function() {
+                    if (!entry.discussionText && (reportingPopupEntries.indexOf(entry) !== -1 ||
+                        entry._mdToken === spcWpcMdsRenderToken)) {
+                        loadReportingDiscussionDetails(entry).catch(function() {});
+                    }
+                }, Math.min(30000, 3000 * entry._detailRetries));
             }
             entry.detail = reportingDiscussionDetail(entry, entry.discussionText);
             if (typeof entry.refreshPopupTiming === 'function') {
@@ -28469,9 +28557,39 @@
         }
     }
 
+    let spcWpcMdsRenderToken = 0;
+    // Adds a discussion polygon only once its expiry is known and still in
+    // the future. When the feed omits the expiry, the official text (which
+    // holds the valid window) is loaded first, so a recently expired
+    // discussion never flashes on the map.
+    function addSpcWpcMdWhenActive(layer, popupEntry, token) {
+        popupEntry._mdToken = token;
+        function add() {
+            if (token !== spcWpcMdsRenderToken || !spcWpcMdsVisible || !spcWpcMdsLayer) return;
+            const expiryMs = reportingDiscussionExpirationMs(popupEntry);
+            if (expiryMs != null && expiryMs <= Date.now()) return;
+            if (spcWpcMdsLayer.hasLayer(layer)) return;
+            layer.addTo(spcWpcMdsLayer);
+            registerReportingPopup(layer, Object.assign(popupEntry, {
+                source: 'spc-wpc-discussions'
+            }));
+            syncReportingMapLayers();
+            scheduleSpcWpcMdsExpiryCheck();
+        }
+        const expiryMs = reportingDiscussionExpirationMs(popupEntry);
+        if (expiryMs != null) {
+            if (expiryMs <= Date.now()) return;
+            add();
+            if (!popupEntry.discussionText) popupEntry.loadDetails().catch(function() {});
+            return;
+        }
+        popupEntry.loadDetails().then(add, add);
+    }
+
     function renderSpcWpcMdsOnMap(data) {
         if (!spcWpcMdsLayer || !window.L) return;
         const L_ref = window.L;
+        const renderToken = ++spcWpcMdsRenderToken;
         spcWpcMdsLayer.clearLayers();
         removeReportingPopupEntries('spc-wpc-discussions');
 
@@ -28567,13 +28685,7 @@
                 expires: expireTime,
                 discussionText: narrative
             });
-            const expiryMs = reportingDiscussionExpirationMs(popupEntry);
-            if (expiryMs != null && expiryMs <= Date.now()) return;
-            layer.addTo(spcWpcMdsLayer);
-            registerReportingPopup(layer, Object.assign(popupEntry, {
-                source: 'spc-wpc-discussions'
-            }));
-            popupEntry.loadDetails().catch(function() {});
+            addSpcWpcMdWhenActive(layer, popupEntry, renderToken);
         });
 
         ((data && data.wpcMpds) || []).forEach(function(mpd, index) {
@@ -28644,12 +28756,7 @@
                 validWindow: validWindow,
                 discussionText: narrative
             });
-            const expiryMs = reportingDiscussionExpirationMs(popupEntry);
-            if (expiryMs != null && expiryMs <= Date.now()) return;
-            layer.addTo(spcWpcMdsLayer);
-            registerReportingPopup(layer, Object.assign(popupEntry, {
-                source: 'spc-wpc-discussions'
-            }));
+            addSpcWpcMdWhenActive(layer, popupEntry, renderToken);
         });
         syncReportingMapLayers();
         scheduleSpcWpcMdsExpiryCheck();
@@ -28668,6 +28775,12 @@
                 !spcWpcMdsVisible || historicalRadarState.active ||
                 key !== reportingSpcWpcMdsBoundsKey(reportingMap.getBounds())) return;
             renderSpcWpcMdsOnMap(data);
+            if (data && data.partial) {
+                clearTimeout(window._spcWpcMdsRetryTimer);
+                window._spcWpcMdsRetryTimer = setTimeout(function() {
+                    if (generation === spcWpcMdsLoadGeneration) loadSpcWpcMdsOnMap();
+                }, 8000);
+            }
         } catch (error) {
             if (generation === spcWpcMdsLoadGeneration) {
                 console.warn('[SkyMonitor] SPC/WPC discussion map overlays failed:', error);
