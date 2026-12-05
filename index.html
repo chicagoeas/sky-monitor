@@ -7716,6 +7716,44 @@
         });
     }
 
+    // A fetch resolves when headers arrive, not when its JSON body finishes.
+    // Forecast deadlines must cover BOTH phases, even if abort is ignored.
+    function _weatherFetchJSON(url, options, timeoutMs) {
+        options = Object.assign({}, options || {});
+        var controller = typeof AbortController === 'function' ? new AbortController() : null;
+        var parentSignal = options.signal;
+        var timer;
+        var onAbort;
+        var deadline = new Promise(function(_, reject) {
+            onAbort = function() {
+                if (controller) controller.abort();
+                var error = new Error('Weather JSON request aborted');
+                error.name = 'AbortError';
+                reject(error);
+            };
+            if (parentSignal) {
+                if (parentSignal.aborted) onAbort();
+                else parentSignal.addEventListener('abort', onAbort, { once: true });
+            }
+            timer = setTimeout(function() {
+                if (controller) controller.abort();
+                reject(new Error('Weather JSON request timed out after ' + timeoutMs + 'ms'));
+            }, timeoutMs);
+        });
+        if (controller) options.signal = controller.signal;
+        var request = Promise.resolve().then(function() {
+            if (parentSignal && parentSignal.aborted) throw new Error('Weather request aborted');
+            return _weatherFetch(url, options);
+        }).then(function(res) {
+            if (!res.ok) throw new Error('Weather request HTTP ' + res.status);
+            return res.json();
+        });
+        return Promise.race([request, deadline]).finally(function() {
+            clearTimeout(timer);
+            if (parentSignal) parentSignal.removeEventListener('abort', onAbort);
+        });
+    }
+
     // Retries a request on network errors, timeouts, 429 and 5xx responses.
     // Used for feeds that are reliable but occasionally drop a single request.
     async function _weatherFetchRetry(url, options, timeouts) {
@@ -12208,14 +12246,15 @@
     // Share the optional TWC/OpenWeather request rather than starting duplicate provider calls.
     async function getWeatherEnrichment() {
         if (_enrichmentPromise) return _enrichmentPromise;
-        var enrichmentPromise = _weatherFetch(WEATHER_WORKER_URL + '/api/weather/enrichment?lat=' +
-            encodeURIComponent(lat) + '&lon=' + encodeURIComponent(lon), {
+        var target = { generation: weatherLoadGeneration, lat: lat, lon: lon };
+        var enrichmentPromise = _weatherFetchJSON(WEATHER_WORKER_URL + '/api/weather/enrichment?lat=' +
+            encodeURIComponent(target.lat) + '&lon=' + encodeURIComponent(target.lon), {
                 signal: window._weatherRequestController ? window._weatherRequestController.signal : undefined
-            }, 12000).then(function(res) {
-                if (!res.ok) throw new Error('Weather enrichment ' + res.status);
-                return res.json();
-            }).then(function(data) {
-                window._fastProviderData = Object.assign({}, window._fastProviderData || {}, data);
+            }, 12000).then(function(data) {
+                if (_twcTargetIsCurrent(target)) {
+                    window._fastProviderData = Object.assign({}, window._fastProviderData || {}, data);
+                    window._fastProviderKey = target.lat + ',' + target.lon;
+                }
                 return data;
             }).catch(function() {
                 // Do not keep a failed request as the shared answer; the next
@@ -15591,17 +15630,16 @@
         var reqLat = lat;
         var reqLon = lon;
         var key = reqLat + ',' + reqLon;
-        if (_twcRetryRequest && _twcRetryRequest.key === key) return _twcRetryRequest.promise;
-        var promise = _weatherFetch(WEATHER_WORKER_URL + '/api/weather/enrichment?lat=' +
+        if (_twcRetryRequest && _twcRetryRequest.key === key &&
+            Date.now() - _twcRetryRequest.startedAt < 16000) return _twcRetryRequest.promise;
+        var promise = _weatherFetchJSON(WEATHER_WORKER_URL + '/api/weather/enrichment?lat=' +
             encodeURIComponent(reqLat) + '&lon=' + encodeURIComponent(reqLon) + '&retry=twc&_=' + Date.now(),
-            undefined, 15000).then(function(res) {
-                if (!res.ok) throw new Error('TWC forecast retry ' + res.status);
-                return res.json();
-            }).then(function(payload) {
+            undefined, 15000).then(function(payload) {
                 var data = payload && payload.twc;
                 if (!_twcForecastLooksUsable(data)) return null;
                 if (reqLat === lat && reqLon === lon) {
                     window._fastProviderData = Object.assign({}, window._fastProviderData || {}, { twc: data });
+                    window._fastProviderKey = key;
                 }
                 return data;
             }).catch(function() {
@@ -15609,7 +15647,7 @@
             }).finally(function() {
                 if (_twcRetryRequest && _twcRetryRequest.promise === promise) _twcRetryRequest = null;
             });
-        _twcRetryRequest = { key: key, promise: promise };
+        _twcRetryRequest = { key: key, promise: promise, startedAt: Date.now() };
         return promise;
     }
 
@@ -15624,25 +15662,12 @@
     function _showTWCForecastUnavailable(retrying) {
         var container = document.getElementById('twc-daily-forecast');
         if (!container) return;
-        // Keep a forecast already on screen; otherwise show a loading state.
-        // The forecast keeps retrying until it loads.
-        if (window._twcRenderedKey && container.querySelector('*')) return;
-        container.textContent = 'Loading daily forecast\u2026';
-        return;
-        var wrap = document.createElement('div');
-        wrap.style.cssText = 'display:flex; flex-direction:column; align-items:flex-start; gap:8px; white-space:normal;';
-        var message = document.createElement('div');
-        message.textContent = retrying
-            ? 'Daily forecast data is temporarily unavailable. Retrying automatically… (Code: WX-503-UNAVAILABLE)'
-            : 'Daily forecast data is temporarily unavailable. Please try again later. (Code: WX-503-UNAVAILABLE)';
-        var button = document.createElement('button');
-        button.type = 'button';
-        button.textContent = 'Try again';
-        button.style.cssText = 'padding:5px 12px; border-radius:8px; border:1px solid rgba(79,195,247,0.45); background:rgba(79,195,247,0.12); color:#d8e2e9; font-size:0.85em; cursor:pointer;';
-        button.addEventListener('click', function() { _retryTWCForecastNow(); });
-        wrap.appendChild(message);
-        wrap.appendChild(button);
-        container.replaceChildren(wrap);
+        // Never erase a working forecast during a same-location refresh.
+        if (window._twcRenderedKey === lat + ',' + lon && container.querySelector('.forecast-card')) return;
+        container.setAttribute('role', 'status');
+        container.setAttribute('aria-live', 'polite');
+        container.setAttribute('aria-busy', 'true');
+        container.textContent = 'Loading daily forecast…';
     }
 
     function _applyTWCForecast(d) {
@@ -15696,7 +15721,13 @@
                                   /thunder|t-storm|tstm/.test(_tonightPhrase);
         // Icons are now hosted locally at icons/wu/{n}.svg and pre-cached by the
         // service worker during install — no data-URL conversion needed.
-        SkyDB.set(SkyDB.S.weather, 'twc_forecast', { ts: Date.now(), data: _slimTwc });
+        // Optional offline storage must not turn a displayed forecast into a
+        // failed load (including IndexedDB rejections in private browsing).
+        try {
+            Promise.resolve(SkyDB.set(SkyDB.S.weather, 'twc_forecast', {
+                ts: Date.now(), data: _slimTwc
+            })).catch(function() {});
+        } catch(e) {}
     }
 
     function _scheduleTWCRecovery(target) {
@@ -15728,11 +15759,14 @@
         _fetchTWCForecastRetry().then(function(data) {
             if (!_twcTargetIsCurrent(target)) return;
             if (data) {
-                _cancelTWCRecovery();
                 _applyTWCForecast(data);
+                _cancelTWCRecovery();
             } else {
                 _scheduleTWCRecovery(target);
             }
+        }).catch(function() {
+            // Rendering can fail too; recovery must never silently stop.
+            if (_twcTargetIsCurrent(target)) _scheduleTWCRecovery(target);
         });
     }
 
@@ -15745,7 +15779,7 @@
         _twcRecoveryAttempt = 0;
         _twcRecoveryTarget = target;
         var container = document.getElementById('twc-daily-forecast');
-        if (container) container.textContent = 'Loading daily forecast…';
+        if (container) _showTWCForecastUnavailable(true);
         _runTWCRecovery();
     }
 
@@ -15773,7 +15807,7 @@
         var container = document.getElementById('twc-daily-forecast');
         if (!container) return;
         var rendered = window._twcRenderedKey === key && window.twcForecastData &&
-            container.children.length > 0;
+            container.querySelector('.forecast-card') !== null;
         if (rendered) { _twcWatchdogFails = 0; return; }
         if (_twcWatchdogKey !== key) { _twcWatchdogKey = key; _twcWatchdogFails = 0; _twcWatchdogNext = Date.now() + 6000; }
         if (Date.now() < _twcWatchdogNext) return;
@@ -15786,7 +15820,7 @@
             ? Promise.resolve(cached) : _fetchTWCForecastRetry();
         p.then(function(data) {
             if (data && key === lat + ',' + lon) {
-                try { _cancelTWCRecovery(); _applyTWCForecast(data); _twcWatchdogFails = 0; return; }
+                try { _applyTWCForecast(data); _cancelTWCRecovery(); _twcWatchdogFails = 0; return; }
                 catch (e) { console.warn('[SkyMonitor] Daily forecast render failed:', e); }
             }
             _twcWatchdogFails++;
@@ -15804,10 +15838,12 @@
     async function fetchTWCForecast() {
         var target = { generation: weatherLoadGeneration, lat: lat, lon: lon };
         _cancelTWCRecovery();
+        _showTWCForecastUnavailable(true);
         try {
             const enrichment = await getWeatherEnrichment();
             let d = (enrichment && enrichment.twc) ||
-                (window._fastProviderData && window._fastProviderData.twc);
+                (window._fastProviderKey === target.lat + ',' + target.lon &&
+                    window._fastProviderData && window._fastProviderData.twc);
             if (!_twcForecastLooksUsable(d)) {
                 if (!_twcTargetIsCurrent(target)) return;
                 // One immediate retry of TWC alone before showing an error.
@@ -16755,14 +16791,14 @@
     }
 
     function renderTWCForecast(data) {
-        window.twcForecastData = data;
-        const cont = document.getElementById('twc-daily-forecast'); cont.innerHTML = '';
-        if (!data || !Array.isArray(data.dayOfWeek) || !data.dayOfWeek.length || !data.daypart || !Array.isArray(data.daypart[0].iconCode)) {
-            cont.textContent = 'Loading daily forecast\u2026';
-            window._twcRenderedKey = '';
-            if (typeof _twcEnsureLoaded === 'function') { _twcWatchdogNext = 0; setTimeout(_twcEnsureLoaded, 500); }
-            return;
+        const cont = document.getElementById('twc-daily-forecast');
+        if (!cont) throw new Error('Daily forecast container is missing');
+        if (!_twcForecastLooksUsable(data)) {
+            _showTWCForecastUnavailable(true);
+            throw new Error('Daily forecast payload is incomplete');
         }
+        // Build off-screen first. A failed update must not clear good cards.
+        const cards = document.createDocumentFragment();
         const daypart = data.daypart[0];
         // Store today's daytime max feels-like for use in Outdoor Score
         (function() {
@@ -16777,7 +16813,7 @@
         })();
         // TWC is the sole source for Outdoor Score. The separate hourly feed
         // must not be used to calculate it.
-        computeOutdoorScore();
+        // Publish the cards before running any dependent/optional widgets.
         // Store rain/mixed-liquid QPF totals for the Flood Outlook. TWC's qpf
         // is liquid-equivalent and can be nonzero during snow-only forecasts;
         // those days should not contribute snowfall to a flood outlook.
@@ -16786,7 +16822,6 @@
             if (_twcSnowOnlyForFloodSlots(daypart, slots)) return 0;
             return (daypart.qpf?.[slots[0]] ?? 0) + (daypart.qpf?.[slots[1]] ?? 0);
         });
-        computeFloodOutlook();
         for (let i = 0; i < data.dayOfWeek.length; ++i) {
             const baseIdx = i * 2;
             const iconNum = daypart.iconCode?.[baseIdx] ?? daypart.iconCode?.[baseIdx + 1];
@@ -16812,9 +16847,17 @@
             if (severeKeywords.some(function(kw) { return dayNarr.includes(kw) || nightNarr.includes(kw); })) {
                 card.insertAdjacentHTML('beforeend', '<div style="position:absolute;top:6px;right:8px;color:#ff1744;font-size:1.1em;font-weight:900;line-height:1;animation:severePulse 2.8s ease-in-out infinite;" title="Severe weather possible">!</div>');
             }
-            cont.appendChild(card);
+            cards.appendChild(card);
         }
+        cont.replaceChildren(cards);
+        cont.setAttribute('aria-busy', 'false');
+        window.twcForecastData = data;
+        window._twcRenderedKey = lat + ',' + lon;
 
+        // These widgets must never prevent the Daily Forecast from appearing.
+        try { computeOutdoorScore(); } catch(e) { console.warn('[SkyMonitor] Outdoor score update failed'); }
+        try { computeFloodOutlook(); } catch(e) { console.warn('[SkyMonitor] Flood outlook update failed'); }
+        try {
         // Daily outlook summary — sits beneath the forecast strip
         var summEl = document.getElementById('daily-summary');
         if (summEl) summEl.innerText = buildDailySummary(data);
@@ -16825,6 +16868,7 @@
             window.pirateHourlyData) {
             renderHourlyOutlook(window.pirateHourlyData, window.pirateTimezoneOffset || 0);
         }
+        } catch(e) { console.warn('[SkyMonitor] Forecast summary update failed'); }
     }
 
     function attachMobileSwipeToClose(modal, surface, closeModal) {
