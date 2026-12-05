@@ -22822,6 +22822,42 @@
         return fallback || '';
     }
 
+    // Keep these exclusions aligned with the alert API Worker.
+    const CUSTOM_SKY_SCHEDULING_EXCLUSIONS = new Set([
+        'MD', 'MCD', 'SVR', 'TOR', 'SMW', 'SPS', 'SQW', 'FFW'
+    ]);
+    function customSkyAlertSupportsScheduling(props) {
+        const code = customSkyAlertValue(props, [
+            'alertClass', 'alert_class', 'alertClassCode', 'alert_class_code',
+            'class', 'severity', 'alertType', 'alert_type', 'event', 'type'
+        ], '').trim().toUpperCase();
+        return !CUSTOM_SKY_SCHEDULING_EXCLUSIONS.has(code);
+    }
+    function customSkyAlertStartValue(props) {
+        const issued = customSkyAlertValue(props, [
+            'issued', 'issuedAt', 'issued_at', 'created_at', 'sent'
+        ], '');
+        return customSkyAlertSupportsScheduling(props)
+            ? customSkyAlertValue(props, [
+                'onset', 'effective', 'effectiveAt', 'effective_at',
+                'starts_at', 'startsAt', 'startTime', 'start_time'
+            ], issued)
+            : issued;
+    }
+    function customSkyAlertHasStarted(props, referenceMs = Date.now()) {
+        const start = parseReportDate(customSkyAlertStartValue(props));
+        return !start || start.getTime() <= referenceMs;
+    }
+    function formatCustomSkyAlertTiming(props) {
+        if (!customSkyAlertHasStarted(props)) {
+            return 'Starts in ' + formatReportingMinutesUntil(customSkyAlertStartValue(props));
+        }
+        return formatReportingExpiry(customSkyAlertValue(props, [
+            'expires', 'expiresAt', 'expires_at', 'expiration',
+            'expirationTime', 'expiration_time', 'ends', 'endTime'
+        ], ''));
+    }
+
     function isCustomAlertCurrentlyActive(props) {
         const activeValue = customSkyAlertValue(
             props,
@@ -22867,7 +22903,7 @@
             const closedDate = parseReportDate(closedAt);
             if (closedDate && closedDate.getTime() <= timestampMs) return false;
         }
-        const onset = customSkyAlertValue(props, [
+        const onset = customSkyAlertStartValue(props) || customSkyAlertValue(props, [
             'onset', 'effective', 'effectiveAt', 'effective_at',
             'issued', 'issuedAt', 'issued_at', 'issue', 'issueTime',
             'issue_time', 'initTime', 'init_time', 'createdAt', 'created_at',
@@ -22923,7 +22959,7 @@
             'uuid', 'alertUuid', 'alert_uuid'
         ], '');
         const info = reportingAlertTimeInfo(props);
-        const issued = customSkyAlertValue(props, [
+        const issued = customSkyAlertStartValue(props) || customSkyAlertValue(props, [
             'onset', 'effective', 'effectiveAt', 'effective_at',
             'issued', 'issuedAt', 'issued_at', 'createdAt', 'created_at',
             'created', 'time', 'timestamp', 'sent', 'sentAt', 'sent_at'
@@ -23773,16 +23809,20 @@
                 if (!feature || !feature.geometry || !customSkyPointInGeometry(lat, lon, feature.geometry)) return;
                 var props = feature.properties || {};
                 var expires = customSkyAlertValue(props, ['expires', 'expiresAt', 'expires_at', 'expiration', 'expirationTime', 'endTime', 'ends'], '');
-                var onset = customSkyAlertValue(props, ['onset', 'effective', 'effectiveAt', 'effective_at', 'issued', 'issuedAt', 'issued_at', 'created_at'], '');
+                var onset = customSkyAlertStartValue(props);
                 var onsetMs = onset ? new Date(onset).getTime() : 0;
                 var expiresMs = expires ? new Date(expires).getTime() : 0;
-                if ((onsetMs && onsetMs > Date.now()) || (expiresMs && expiresMs <= Date.now())) return;
+                if (!isCustomAlertCurrentlyActive(props) || (expiresMs && expiresMs <= Date.now())) return;
+                // Upcoming alerts remain visible, but never activate a discussion early.
+                if (isCustomSkyMesoscaleDiscussion(props) && onsetMs > Date.now()) return;
                 if (isCustomSkyMesoscaleDiscussion(props)) activeMDs.push(feature);
                 else if (customSkyThreatInfo(feature)) activeFeatures.push(feature);
             });
             window.customSkyActiveFeatures = activeFeatures;
             window.customSkyActiveMDs = activeMDs;
-            window.customSkyThreatAlerts = activeFeatures.map(customSkyThreatInfo).filter(Boolean);
+            window.customSkyThreatAlerts = activeFeatures.filter(function(feature) {
+                return customSkyAlertHasStarted(feature.properties || {});
+            }).map(customSkyThreatInfo).filter(Boolean);
         } catch (e) {
             window.customSkyThreatAlerts = [];
             window.customSkyActiveFeatures = [];
@@ -23892,7 +23932,10 @@
         }
         if (!(window.activeAlertEvents || []).length) stack.innerHTML = '';
         var checklist = document.getElementById('safety-checklist');
-        var customChecklistChoice = features.map(function(feature) {
+        var startedFeatures = features.filter(function(feature) {
+            return customSkyAlertHasStarted(feature.properties || {});
+        });
+        var customChecklistChoice = startedFeatures.map(function(feature) {
             var threat = customSkyThreatInfo(feature);
             return { feature: feature, threat: threat, checklist: customSkyChecklistInfo(feature, threat) };
         }).filter(function(item) {
@@ -23915,7 +23958,7 @@
         // replace it when their severity is strictly higher than the strongest
         // NWS alert. Equal-level and higher-level NWS alerts always win.
         if (banner) {
-            var bannerChoice = features.map(function(feature) {
+            var bannerChoice = startedFeatures.map(function(feature) {
                 return { feature: feature, threat: customSkyThreatInfo(feature) };
             }).filter(function(item) { return !!item.threat; }).sort(function(a, b) {
                 return customSkyBannerScore(b.threat) - customSkyBannerScore(a.threat);
@@ -23987,8 +24030,11 @@
             ], '') || alertId || (feature.id != null ? String(feature.id) : '') || String(index);
             var customHazardId = 'custom-hazard-' +
                 String(stableAlertId).replace(/[^a-zA-Z0-9_-]/g, '_');
-             var customTiming = expires
-                 ? '<div style="display:inline-block;font-size:0.72em;color:' + customCardTextColor + ';background:rgba(0,0,0,0.22);border-radius:4px;padding:2px 7px;margin-top:4px;">Expires ' + escapeHtml(_fmtAlertTime(expires)) + '</div>'
+             var customStart = customSkyAlertStartValue(props);
+             var customUpcoming = !customSkyAlertHasStarted(props);
+             var customTiming = (customUpcoming || expires)
+                 ? '<div style="display:inline-block;font-size:0.72em;color:' + customCardTextColor + ';background:rgba(0,0,0,0.22);border-radius:4px;padding:2px 7px;margin-top:4px;">' +
+                     (customUpcoming ? 'In effect ' + escapeHtml(_fmtAlertTime(customStart)) : 'Expires ' + escapeHtml(_fmtAlertTime(expires))) + '</div>'
                 : '';
             var sourceLine = '<div style="font-size:0.72em;line-height:1.45;margin-top:3px;color:' + customCardTextColor + ';opacity:0.82;">SkyMonitor Custom Alert <a class="custom-alerts-help" href="/about-custom-alerts" aria-label="Learn about SkyMonitor custom alerts" title="Learn about SkyMonitor custom alerts" onclick="event.stopPropagation();">?</a></div>';
              var fullDetails = '<div id="full-' + customHazardId + '" class="alert-full-text">' +
@@ -23996,6 +24042,7 @@
                  escapeHtml(timeInfo.value ? formatCustomSkyAlertTime(timeInfo.value) : '') + '</div>' +
                  '<div style="margin-top:4px;"><b>' + escapeHtml(timeInfo.actorLabel) + ':</b> ' +
                  escapeHtml(issuer) + '</div>' +
+                 (customStart ? '<div style="margin-top:4px;"><b>Starts:</b> ' + escapeHtml(formatCustomSkyAlertTime(customStart)) + '</div>' : '') +
                  summaryHtml + actionHtml + '</div>';
             var card = document.createElement('div');
             card.className = 'alert-card custom-skymonitor-hazard';
@@ -24253,12 +24300,11 @@
                   const issuedAge = isArchived && issuedDate && issuedDate.getTime() <= Date.now()
                     ? formatExpiredAgo(Math.max(0, (Date.now() - issuedDate.getTime()) / 1000))
                     : '';
-                  const expiryMeta = expires
-                      ? formatReportingExpiry(expires)
-                     : '';
+                  const expiryMeta = formatCustomSkyAlertTiming(props);
                  const customDetail = reportingPopupDetailRows([
                      [timeInfo.label, timeInfo.value ? formatReportingDateTimeNoSeconds(timeInfo.value) : ''],
                      [timeInfo.actorLabel, issuer],
+                     ['Starts', customSkyAlertStartValue(props) ? formatReportingDateTimeNoSeconds(customSkyAlertStartValue(props)) : ''],
                      ['Valid through', expires ? formatReportingDateTimeNoSeconds(expires) : '']
                  ]) + (isMd ? mdContent : summaryLine + actionLine);
                   const alertId = customSkyAlertValue(props, [
@@ -26276,7 +26322,7 @@
     function _historicalRadarTimeWindow(feature) {
         const props = feature && feature.properties ? feature.properties : {};
         const info = reportingAlertTimeInfo(props);
-        const issuedValue = customSkyAlertValue(props, [
+        const issuedValue = customSkyAlertStartValue(props) || customSkyAlertValue(props, [
             'onset', 'effective', 'effectiveAt', 'effective_at',
             'issued', 'issuedAt', 'issued_at', 'created_at', 'sent'
         ], '') || (info && info.value) || '';
