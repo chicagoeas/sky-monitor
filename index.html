@@ -28539,7 +28539,15 @@
         if (!entry) return Promise.resolve('');
         if (!entry.discussionText) {
             const cached = reportingDiscussionTextCache.get(reportingDiscussionCacheKey(entry));
-            if (cached) entry.discussionText = cached;
+            if (cached) {
+                // The cached text has its header (issue time, Valid line)
+                // filtered out, so restore the timing parsed from the original.
+                entry.discussionText = cached.text;
+                if (cached.area) entry.area = cached.area;
+                if (cached.issued) entry.issued = cached.issued;
+                if (cached.expires) entry.expires = cached.expires;
+                if (cached.validWindow) entry.validWindow = cached.validWindow;
+            }
         }
         if (entry.discussionText) {
             entry.discussionText = prepareReportingDiscussionText(
@@ -28547,6 +28555,11 @@
                 entry.discussionText
             );
             entry.detail = reportingDiscussionDetail(entry, entry.discussionText);
+            refreshOpenReportingDiscussionPopup(entry);
+            if (typeof entry.refreshPopupTiming === 'function') {
+                try { entry.refreshPopupTiming(Date.now()); } catch (err) {}
+            }
+            scheduleSpcWpcMdsExpiryCheck();
             return Promise.resolve(entry.detail);
         }
         if (entry._discussionLoadPromise) return entry._discussionLoadPromise;
@@ -28581,7 +28594,13 @@
                     entry.discussionUnavailable = '';
                     entry._detailRetries = 0;
                     reportingDiscussionTextCache.set(
-                        reportingDiscussionCacheKey(entry), entry.discussionText);
+                        reportingDiscussionCacheKey(entry), {
+                            text: entry.discussionText,
+                            area: entry.area || '',
+                            issued: entry.issued || '',
+                            expires: entry.expires || '',
+                            validWindow: entry.validWindow || ''
+                        });
                 } else {
                     throw new Error('Official discussion text is unavailable');
                 }
@@ -28615,6 +28634,15 @@
     }
 
     function prepareReportingDiscussionEntry(entry) {
+        const cachedMd = !entry.discussionText &&
+            reportingDiscussionTextCache.get(reportingDiscussionCacheKey(entry));
+        if (cachedMd) {
+            entry.discussionText = cachedMd.text;
+            if (cachedMd.area) entry.area = cachedMd.area;
+            if (cachedMd.issued) entry.issued = cachedMd.issued;
+            if (cachedMd.expires) entry.expires = cachedMd.expires;
+            if (cachedMd.validWindow) entry.validWindow = cachedMd.validWindow;
+        }
         if (entry.discussionText) {
             entry.discussionText = prepareReportingDiscussionText(
                 entry,
