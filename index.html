@@ -28515,8 +28515,32 @@
             (expiry ? ' \u00B7 ' + escapeHtml(expiry) : '');
     }
 
+    // Official discussion text survives map re-renders (which rebuild every
+    // entry), so a refresh never drops already-loaded text back to "Loading".
+    const reportingDiscussionTextCache = new Map();
+    function reportingDiscussionCacheKey(entry) {
+        return (entry.provider || '') + ':' +
+            (entry.discussionNumber || entry.officialUrl || entry.popupKey || '');
+    }
+    // A response body can stall after headers arrive (the fetch deadline
+    // only covers the headers), which would leave the load pending forever.
+    function reportingReadBodyWithTimeout(promise, ms) {
+        return Promise.race([promise, new Promise(function(_, reject) {
+            setTimeout(function() { reject(new Error('Discussion body timed out')); }, ms);
+        })]);
+    }
+    function refreshOpenReportingDiscussionPopup(entry) {
+        if (entry && entry.detail) {
+            try { updateReportingPopupEntry(entry, entry.detail); } catch (e) {}
+        }
+    }
+
     function loadReportingDiscussionDetails(entry) {
         if (!entry) return Promise.resolve('');
+        if (!entry.discussionText) {
+            const cached = reportingDiscussionTextCache.get(reportingDiscussionCacheKey(entry));
+            if (cached) entry.discussionText = cached;
+        }
         if (entry.discussionText) {
             entry.discussionText = prepareReportingDiscussionText(
                 entry,
@@ -28536,7 +28560,7 @@
                         cache: 'no-store'
                     });
                     if (!response.ok) throw new Error('WPC discussion ' + response.status);
-                    const product = await response.json();
+                    const product = await reportingReadBodyWithTimeout(response.json(), 15000);
                     officialText = String(product && product.discussionText || '').trim();
                     if (product && product.area) entry.area = product.area;
                     if (product && product.issued) entry.issued = product.issued;
@@ -28546,7 +28570,7 @@
                         cache: 'no-store'
                     });
                     if (!response.ok) throw new Error('Official discussion ' + response.status);
-                    const html = await response.text();
+                    const html = await reportingReadBodyWithTimeout(response.text(), 15000);
                     officialText = reportingDiscussionTextFromHtml(html);
                 }
                 if (officialText) {
@@ -28555,6 +28579,9 @@
                         officialText
                     );
                     entry.discussionUnavailable = '';
+                    entry._detailRetries = 0;
+                    reportingDiscussionTextCache.set(
+                        reportingDiscussionCacheKey(entry), entry.discussionText);
                 } else {
                     throw new Error('Official discussion text is unavailable');
                 }
@@ -28570,6 +28597,9 @@
                 }, Math.min(30000, 3000 * entry._detailRetries));
             }
             entry.detail = reportingDiscussionDetail(entry, entry.discussionText);
+            // Push the result into an already-open popup; background retries
+            // otherwise update the entry without touching what's on screen.
+            refreshOpenReportingDiscussionPopup(entry);
             if (typeof entry.refreshPopupTiming === 'function') {
                 entry.refreshPopupTiming(Date.now());
             }
