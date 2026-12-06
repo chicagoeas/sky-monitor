@@ -1198,6 +1198,26 @@
             min-height: 28px;
             padding: 4px !important;
         }
+        /* Refresh feedback: the arrow turns once whenever the map starts
+           reloading, whether that came from the refresh button or from a
+           timer. Only the glyph rotates, so the button box never moves. */
+        #reporting-map-refresh-icon,
+        #tropical-route-refresh-icon {
+            display: inline-block;
+            transform-origin: 50% 50%;
+        }
+        @keyframes skymonitor-refresh-spin {
+            from { transform: rotate(0deg); }
+            to { transform: rotate(360deg); }
+        }
+        .skymonitor-refresh-spin {
+            animation: skymonitor-refresh-spin 0.8s cubic-bezier(0.4, 0.0, 0.2, 1) 1;
+        }
+        @media (prefers-reduced-motion: reduce) {
+            .skymonitor-refresh-spin {
+                animation: none;
+            }
+        }
         html.radar-route #reporting-map-title,
         html.tropical-route #tropical-route-title {
             font-size: clamp(0.68rem, 3.6vw, 1rem);
@@ -2833,7 +2853,7 @@
             <span id="tropical-route-title">TROPICAL TRACKER</span>
             <div class="tropical-route-header-actions">
                 <button id="tropical-route-refresh" class="tropical-route-icon-btn" type="button"
-                        onclick="loadTropicalRouteData(true)" title="Refresh" aria-label="Refresh">&#8635;</button>
+                        onclick="loadTropicalRouteData(true)" title="Refresh" aria-label="Refresh"><span id="tropical-route-refresh-icon">&#8635;</span></button>
                 <button id="tropical-route-settings-btn" class="tropical-route-icon-btn" type="button"
                         onclick="toggleTropicalSettings()" title="Map layers" aria-label="Map layers" aria-expanded="false">&#9881;&#65039;</button>
                 <button id="tropical-route-back" class="tropical-route-icon-btn" type="button"
@@ -3672,7 +3692,7 @@
                         <img src="/icons/wu/2.svg" alt="" aria-hidden="true">
                     </button>
                     <button id="historical-radar-clock-button" type="button" onclick="openHistoricalRadarPicker()" title="Choose historical radar time" aria-label="Choose historical radar time">&#128336;</button>
-                    <button onclick="refreshReportingMap()" style="background:rgba(79,195,247,0.15); border:1px solid var(--primary); color:var(--primary); padding:4px 11px; border-radius:6px; font-size:0.8em; cursor:pointer;" title="Refresh">&#8635;</button>
+                    <button id="reporting-map-refresh-btn" onclick="refreshReportingMap()" style="background:rgba(79,195,247,0.15); border:1px solid var(--primary); color:var(--primary); padding:4px 11px; border-radius:6px; font-size:0.8em; cursor:pointer;" title="Refresh" aria-label="Refresh"><span id="reporting-map-refresh-icon">&#8635;</span></button>
                     <button id="map-settings-btn" onclick="toggleMapSettings()" style="background:rgba(79,195,247,0.15); border:1px solid var(--primary); color:var(--primary); padding:4px 10px; border-radius:6px; font-size:0.8em; cursor:pointer;" title="Map layers">&#9881;&#65039;</button>
                     <button id="open-radar-btn" onclick="openRadarRoute()" style="background:rgba(0,230,118,0.14); border:1px solid #00e676; color:#00e676; padding:4px 10px; border-radius:6px; font-size:0.8em; cursor:pointer;" title="Open fullscreen live reporting map">&#x26F6;</button>
                     <button id="close-radar-btn" onclick="closeRadarRoute()" style="display:none; background:rgba(244,67,54,0.16); border:1px solid #ef5350; color:#ff6b61; padding:4px 10px; border-radius:6px; font-size:0.8em; cursor:pointer;" title="Return to SkyMonitor" aria-label="Return to SkyMonitor">&#x26F6;</button>
@@ -24486,7 +24506,20 @@
         customSkyDeepLinkEntry = null;
     }
 
+    // Refresh feedback: turn the refresh arrow once when the map begins
+    // reloading. The class is dropped and re-applied around a forced reflow
+    // so a later refresh spins the arrow again instead of being swallowed by
+    // an animation the browser still considers running.
+    function spinSkyMonitorRefreshIcon(iconId) {
+        const icon = document.getElementById(iconId);
+        if (!icon) return;
+        icon.classList.remove('skymonitor-refresh-spin');
+        void icon.offsetWidth;
+        icon.classList.add('skymonitor-refresh-spin');
+    }
+
     function refreshReportingMap() {
+        spinSkyMonitorRefreshIcon('reporting-map-refresh-icon');
         // Archived overlays must be wiped before live data loads. A plain
         // live refresh keeps the current overlays on screen instead; every
         // loader swaps its own layer the moment its new data is ready, so
@@ -26920,6 +26953,7 @@
             renderReportCategories();
             if (!window._radarRefreshTimer) {
                 window._radarRefreshTimer = setInterval(function() {
+                    spinSkyMonitorRefreshIcon('reporting-map-refresh-icon');
                     loadReportingMapData();
                     if (!historicalRadarState.active &&
                         reportingRadarLayerMode !== 'single') {
@@ -32343,6 +32377,7 @@
         var status = document.getElementById('tropical-route-status');
         if (status) status.textContent = '';
         if (forceRefresh) {
+            spinSkyMonitorRefreshIcon('tropical-route-refresh-icon');
             tropicalJtwcTextCache = Object.create(null);
         }
         try {
@@ -34032,6 +34067,7 @@
                         radarFrame.src = 'https://www.rainviewer.com/map.html?loc=' + lat + ',' + lon + ',8&oFa=0&oC=1&oU=0&oCS=1&oF=0&oAP=0&rmt=4&c=3&o=83&lm=1&layer=radar&sm=1&sn=1&hu=false';
                     }
                     if (document.getElementById('reporting-tab') && document.getElementById('reporting-tab').classList.contains('active')) {
+                        spinSkyMonitorRefreshIcon('reporting-map-refresh-icon');
                         loadReportingMapData();
                     }
                 } catch(e) {
@@ -35486,6 +35522,7 @@
                 }
             }, 80);
             window._radarRefreshTimer = setInterval(function() {
+                spinSkyMonitorRefreshIcon('reporting-map-refresh-icon');
                 loadReportingMapData();
                 if (!historicalRadarState.active &&
                     reportingRadarLayerMode !== 'single') {
