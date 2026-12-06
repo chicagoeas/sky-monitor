@@ -27779,6 +27779,59 @@
         return !featureYear || featureYear === wanted.year;
     }
 
+    // NWS API fallback for live storm-based warning polygons, shaped like
+    // IEM sbw.geojson features so the existing map code can draw them.
+    async function fetchNwsApiLiveWarningPolygons() {
+        const events = [
+            'Tornado Warning', 'Severe Thunderstorm Warning', 'Flash Flood Warning',
+            'Special Marine Warning', 'Snow Squall Warning', 'Extreme Wind Warning',
+            'Dust Storm Warning'
+        ];
+        try {
+            const url = 'https://api.weather.gov/alerts/active?status=actual&event=' +
+                encodeURIComponent(events.join(','));
+            const response = await fetch(url, {
+                cache: 'no-store',
+                headers: { 'Accept': 'application/geo+json' }
+            });
+            if (!response.ok) return [];
+            const payload = await response.json();
+            const out = [];
+            (payload.features || []).forEach(function(feature) {
+                if (!feature || !feature.geometry) return;
+                const props = feature.properties || {};
+                const params = props.parameters || {};
+                const vtecList = (Array.isArray(params.VTEC) ? params.VTEC : [params.VTEC])
+                    .filter(function(v) { return typeof v === 'string' && v.trim(); });
+                const identity = vtecList.map(parseNwsRadarVtecIdentity)
+                    .find(function(item) { return item && item.significance === 'W'; });
+                if (!identity) return;
+                out.push({
+                    type: 'Feature',
+                    geometry: feature.geometry,
+                    properties: Object.assign({}, props, {
+                        id: props.id || feature.id || '',
+                        product_identifier: props.id || feature.id || '',
+                        phenomena: identity.phenomena,
+                        significance: identity.significance,
+                        wfo: identity.wfo,
+                        eventid: Number(identity.eventid),
+                        year: identity.year,
+                        type: props.event || '',
+                        issue: props.sent || props.effective || '',
+                        expire: props.ends || props.expires || '',
+                        VTEC: vtecList,
+                        nwsApiFallback: true
+                    })
+                });
+            });
+            return out;
+        } catch (error) {
+            console.warn('[SkyMonitor] NWS API warning fallback failed:', error);
+            return [];
+        }
+    }
+
     function openDeepLinkedNwsRadarAlert() {
         if (!NWS_RADAR_DEEP_LINK_VTEC || nwsRadarDeepLinkHandled ||
             !reportingMap || !window.L || !alertPolygonLayer) return false;
@@ -28241,9 +28294,33 @@
                 console.warn('[SkyMonitor] Environment Canada map alerts failed:', e);
             }
             try {
-                const sbwRes = prefetchedAlertFeeds[1];
-                if (sbwRes.ok) {
-                    const sbwData = sbwRes.json();
+                let sbwRes = prefetchedAlertFeeds[1];
+                let sbwPayload = sbwRes.ok ? sbwRes.json() : null;
+                const iemSbwUsable = !!(sbwPayload && Array.isArray(sbwPayload.features));
+                const iemHasDeepLink = iemSbwUsable && NWS_RADAR_DEEP_LINK_VTEC &&
+                    sbwPayload.features.some(function(f) {
+                        return f && nwsRadarAlertMatchesDeepLink(f.properties);
+                    });
+                // Live warning polygons normally come from IEM. When IEM is
+                // down (or is missing a linked live warning), fall back to the
+                // NWS API so live alerts and archive links keep working.
+                if (!iemSbwUsable || (NWS_RADAR_DEEP_LINK_VTEC && !iemHasDeepLink)) {
+                    const nwsFallback = await fetchNwsApiLiveWarningPolygons();
+                    if (nwsFallback.length) {
+                        const merged = iemSbwUsable ? sbwPayload.features.slice() : [];
+                        nwsFallback.forEach(function(f) {
+                            if (iemSbwUsable && merged.some(function(existing) {
+                                return nwsRadarAlertIdentityMatches(
+                                    existing.properties, f.properties);
+                            })) return;
+                            merged.push(f);
+                        });
+                        sbwPayload = { features: merged };
+                        sbwRes = { ok: true };
+                    }
+                }
+                if (sbwRes.ok && sbwPayload) {
+                    const sbwData = sbwPayload;
                     // phenomena codes for short-fused warnings
                     const supportedShortFusedPhenomena = new Set([
                         'TO', 'SV', 'FF', 'MA', 'SQ', 'EW', 'DS'
