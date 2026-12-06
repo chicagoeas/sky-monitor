@@ -24487,12 +24487,22 @@
     }
 
     function refreshReportingMap() {
+        // Archived overlays must be wiped before live data loads. A plain
+        // live refresh keeps the current overlays on screen instead; every
+        // loader swaps its own layer the moment its new data is ready, so
+        // nothing blinks off and back on.
+        const leavingHistoricalMode = !!(historicalRadarState.active || historicalRadarPending);
         deactivateHistoricalRadarMode();
         // Do not let the deep-link archive fallback resurrect an old polygon.
         reportingMapManualRefresh = true;
         customSkyDeepLinkHandled = true;
         window._pendingCustomSkyMDKey = '';
-        clearReportingMapDataLayers();
+        if (leavingHistoricalMode) {
+            clearReportingMapDataLayers();
+        } else {
+            spcWpcMdsLoadGeneration++;
+            customSkyDeepLinkEntry = null;
+        }
         try {
             const refreshedUrl = new URL(window.location.href);
             if (refreshedUrl.searchParams.has('alert')) {
@@ -28122,21 +28132,48 @@
         // still show active NWS polygons, and a U.S. location should still
         // show Canadian polygons whenever they are in the map view.
         try {
+            // Download every polygon feed first (side by side), then clear
+            // and redraw the layer in one uninterrupted step. Clearing before
+            // the downloads left the map empty until they finished, which
+            // made every polygon blink on each refresh.
+            const prefetchAlertFeed = function(url, options) {
+                return fetch(url, options).then(function(response) {
+                    if (!response.ok) return { ok: false };
+                    return response.json().then(function(payload) {
+                        return { ok: true, json: function() { return payload; } };
+                    });
+                }).catch(function(error) {
+                    console.warn('[SkyMonitor] Map alert feed failed:', url, error);
+                    return { ok: false };
+                });
+            };
+            // Fetch the full Canadian alert footprint rather than tying
+            // the feed to the weather-location country or current
+            // viewport. Leaflet will only display the polygons in view.
+            var canadaAlertUrl = ENVIRONMENT_CANADA_ALERTS_URL +
+                '?f=json&lang=en-CA&limit=200&bbox=-141,41,-52,84';
+            const prefetchedAlertFeeds = await Promise.all([
+                prefetchAlertFeed(canadaAlertUrl, {
+                    cache: 'no-store',
+                    headers: { 'Accept': 'application/geo+json, application/json' }
+                }),
+                prefetchAlertFeed('https://mesonet.agron.iastate.edu/geojson/sbw.geojson'),
+                // IEM's SPS GeoJSON service returns only statements with
+                // storm-based polygons, excluding county-based SPS alerts.
+                prefetchAlertFeed('https://mesonet.agron.iastate.edu/geojson/sps.py', {
+                    cache: 'no-store',
+                    headers: { 'Accept': 'application/geo+json, application/json' }
+                })
+            ]);
+            // Nothing below waits on the network, so the old polygons are
+            // replaced by the new ones without an empty frame in between.
             alertPolygonLayer.clearLayers();
             removeReportingPopupEntries('nws');
             removeReportingPopupEntries('environment-canada');
             try {
-                // Fetch the full Canadian alert footprint rather than tying
-                // the feed to the weather-location country or current
-                // viewport. Leaflet will only display the polygons in view.
-                var canadaAlertUrl = ENVIRONMENT_CANADA_ALERTS_URL +
-                    '?f=json&lang=en-CA&limit=200&bbox=-141,41,-52,84';
-                var canadaRes = await fetch(canadaAlertUrl, {
-                    cache: 'no-store',
-                    headers: { 'Accept': 'application/geo+json, application/json' }
-                });
+                var canadaRes = prefetchedAlertFeeds[0];
                 if (canadaRes.ok) {
-                    var canadaPayload = await canadaRes.json();
+                    var canadaPayload = canadaRes.json();
                     var canadaFeatures = Array.isArray(canadaPayload.features)
                         ? canadaPayload.features : [];
                     var seenCanadaAlerts = {};
@@ -28204,9 +28241,9 @@
                 console.warn('[SkyMonitor] Environment Canada map alerts failed:', e);
             }
             try {
-                const sbwRes = await fetch('https://mesonet.agron.iastate.edu/geojson/sbw.geojson');
+                const sbwRes = prefetchedAlertFeeds[1];
                 if (sbwRes.ok) {
-                    const sbwData = await sbwRes.json();
+                    const sbwData = sbwRes.json();
                     // phenomena codes for short-fused warnings
                     const supportedShortFusedPhenomena = new Set([
                         'TO', 'SV', 'FF', 'MA', 'SQ', 'EW', 'DS'
@@ -28279,17 +28316,9 @@
                 console.warn('[SkyMonitor] NWS map alerts failed:', e);
             }
             try {
-                // IEM's SPS GeoJSON service returns only statements with
-                // storm-based polygons, excluding county-based SPS alerts.
-                const spsRes = await fetch(
-                    'https://mesonet.agron.iastate.edu/geojson/sps.py',
-                    {
-                        cache: 'no-store',
-                        headers: { 'Accept': 'application/geo+json, application/json' }
-                    }
-                );
+                const spsRes = prefetchedAlertFeeds[2];
                 if (spsRes.ok) {
-                    const spsData = await spsRes.json();
+                    const spsData = spsRes.json();
                     registerIemSpsPolygons(
                         spsData.features,
                         L_ref,
@@ -28844,10 +28873,26 @@
     // the future. When the feed omits the expiry, the official text (which
     // holds the valid window) is loaded first, so a recently expired
     // discussion never flashes on the map.
+    // Discussion outlines already on the map, by discussion, while a refresh
+    // is drawing their replacements.
+    let spcWpcMdsPreviousLayers = {};
     function addSpcWpcMdWhenActive(layer, popupEntry, token) {
         popupEntry._mdToken = token;
+        // Keep the outline that is already on the map until this one is
+        // ready to take its place, so a refresh never blinks it off and on.
+        const mdKey = String(popupEntry.popupKey || '');
+        layer._skyMdKey = mdKey;
+        const previousLayer = mdKey ? spcWpcMdsPreviousLayers[mdKey] : null;
+        if (previousLayer) delete spcWpcMdsPreviousLayers[mdKey];
+        function dropPrevious() {
+            if (previousLayer && spcWpcMdsLayer &&
+                spcWpcMdsLayer.hasLayer(previousLayer)) {
+                spcWpcMdsLayer.removeLayer(previousLayer);
+            }
+        }
         function add() {
             if (token !== spcWpcMdsRenderToken || !spcWpcMdsVisible || !spcWpcMdsLayer) return;
+            dropPrevious();
             const expiryMs = reportingDiscussionExpirationMs(popupEntry);
             if (expiryMs != null && expiryMs <= Date.now()) return;
             if (spcWpcMdsLayer.hasLayer(layer)) return;
@@ -28860,7 +28905,7 @@
         }
         const expiryMs = reportingDiscussionExpirationMs(popupEntry);
         if (expiryMs != null) {
-            if (expiryMs <= Date.now()) return;
+            if (expiryMs <= Date.now()) { dropPrevious(); return; }
             add();
             if (!popupEntry.discussionText) popupEntry.loadDetails().catch(function() {});
             return;
@@ -28872,7 +28917,19 @@
         if (!spcWpcMdsLayer || !window.L) return;
         const L_ref = window.L;
         const renderToken = ++spcWpcMdsRenderToken;
-        spcWpcMdsLayer.clearLayers();
+        // Do not empty the layer up front. Each discussion that is still
+        // active is swapped for its new outline in place; whatever is left
+        // over (ended or no longer in the feed) is removed at the end.
+        spcWpcMdsPreviousLayers = {};
+        const unkeyedPreviousLayers = [];
+        spcWpcMdsLayer.getLayers().forEach(function(previousLayer) {
+            const key = previousLayer && previousLayer._skyMdKey;
+            if (key && !spcWpcMdsPreviousLayers[key]) spcWpcMdsPreviousLayers[key] = previousLayer;
+            else unkeyedPreviousLayers.push(previousLayer);
+        });
+        unkeyedPreviousLayers.forEach(function(previousLayer) {
+            spcWpcMdsLayer.removeLayer(previousLayer);
+        });
         removeReportingPopupEntries('spc-wpc-discussions');
 
         ((data && data.spcFeatures) || []).forEach(function(feature, index) {
@@ -29040,6 +29097,14 @@
             });
             addSpcWpcMdWhenActive(layer, popupEntry, renderToken);
         });
+        // Anything not claimed above has ended or left the feed.
+        Object.keys(spcWpcMdsPreviousLayers).forEach(function(key) {
+            const leftover = spcWpcMdsPreviousLayers[key];
+            if (leftover && spcWpcMdsLayer.hasLayer(leftover)) {
+                spcWpcMdsLayer.removeLayer(leftover);
+            }
+        });
+        spcWpcMdsPreviousLayers = {};
         syncReportingMapLayers();
         scheduleSpcWpcMdsExpiryCheck();
     }
@@ -29152,8 +29217,6 @@
 
         // NWS Local Storm Reports via IEM MESONET
         try {
-            lsrLayer.clearLayers();
-            removeReportingPopupEntries('iem-lsr');
             const lsrUrl = isHistorical
                 ? 'https://mesonet.agron.iastate.edu/geojson/lsr.php?sts=' +
                     encodeURIComponent(_historicalRadarIso(
@@ -29173,6 +29236,9 @@
                 : await fetch(lsrUrl).then(function(response) {
                     return response.ok ? response.json() : null;
                 });
+            // Swap only after the download so reports do not blink.
+            lsrLayer.clearLayers();
+            removeReportingPopupEntries('iem-lsr');
             if (lsrData) {
                     const LSR_ICON_TYPES = { tornado:'Tornado / Funnel Cloud', funnel:'Tornado / Funnel Cloud', hail:'Hail', wind:'Wind Damage', wnd:'Wind Damage', tstm:'Thunderstorm', flood:'Flooding', snow:'Heavy Snow', rain:'Rain', ice:'Ice / Freezing Rain', lightning:'Lightning Strike', fire:'Fire', dust:'Dust Storm', fog:'Fog', trop:'Tropical Cyclone', cyclone:'Tropical Cyclone' };
                  const LSR_COLORS = { tornado:'#ff1744', funnel:'#90a4ae', hail:'#e0f7fa', wind:'#ff9100', wnd:'#ff9100', tstm:'#ffeb3b', flood:'#00e676', snow:'#ffffff', rain:'#4fc3f7', fire:'#ff5722', ice:'#81d4fa', lightning:'#90a4ae', dust:'#c8a800', fog:'#90a4ae', trop:'#e040fb', cyclone:'#e040fb' };
@@ -29259,12 +29325,17 @@
                     });
                 });
             }
-        } catch(e) { console.warn('LSR fetch error:', e); }
+        } catch(e) {
+            console.warn('LSR fetch error:', e);
+            // Never leave live reports on an archived frame.
+            if (isHistorical) {
+                lsrLayer.clearLayers();
+                removeReportingPopupEntries('iem-lsr');
+            }
+        }
 
         // SkyMonitor user reports
         try {
-            userReportLayer.clearLayers();
-            removeReportingPopupEntries('skymonitor-reports');
             const payload = isHistorical
                 ? await _fetchHistoricalRadarJson(
                     'skymonitor-reports',
@@ -29274,6 +29345,9 @@
                 : await fetch(REPORTS_WORKER_URL).then(function(response) {
                     return response.ok ? response.json() : null;
                 });
+            // Swap only after the download so reports do not blink.
+            userReportLayer.clearLayers();
+            removeReportingPopupEntries('skymonitor-reports');
             if (payload) {
                 const reports = Array.isArray(payload) ? payload : (payload.reports || []);
                 const maxAgeMs = showOlder ? 48 * 3600 * 1000 : FRESH_MS;
