@@ -3766,7 +3766,7 @@
                     <button class="btn-opt" onclick="switchCPCPeriod('3mo', this)">Three Month</button>
                 </div>
             </div>
-            <a id="spc-link" target="_blank" title="Click to view full size on NOAA">
+            <a id="spc-link" target="_blank" title="Click to open" onclick="return openOutlookOnLiveMap(event)">
                 <div style="background:#111; border-radius:15px; overflow:hidden; border:1px solid #333; margin-bottom:20px;">
                     <img id="spc-map" style="width:100%; display:block; min-height:200px;">
                 </div>
@@ -20576,6 +20576,54 @@
         });
     }
 
+    // Tapping the SPC/WPC outlook image on the home card opens the live
+    // reporting map on that same outlook and day instead of the NOAA image.
+    let spcWpcOutlookZoomPending = false;
+    function openOutlookOnLiveMap(event) {
+        if (activeOutlookCenter !== 'spc' && activeOutlookCenter !== 'wpc') return true;
+        if (_isOffline) return true;
+        if (event) event.preventDefault();
+        const product = activeOutlookCenter === 'wpc' ? 'wpc:ero' : 'spc:cat';
+        const range = spcWpcOutlookDayRange(product);
+        const day = Math.max(range[0], Math.min(range[1], parseInt(activeSPCDay, 10) || 1));
+        spcWpcOutlookVisible = true;
+        spcWpcOutlookProduct = product;
+        spcWpcOutlookDay = day;
+        localStorage.setItem('report_spc_wpc_outlooks_on', '1');
+        localStorage.setItem('report_spc_wpc_outlook_product', product);
+        localStorage.setItem('report_spc_wpc_outlook_day', String(day));
+        spcWpcOutlookZoomPending = true;
+        openRadarRoute();
+        syncSpcWpcOutlookControls();
+        // If the map is not built yet, its setup loads the outlook itself.
+        if (reportingMap) {
+            syncReportingMapLayers();
+            loadSpcWpcOutlookOnMap();
+        }
+        return false;
+    }
+
+    // Brings the drawn risk areas into view, unless they already fill a
+    // reasonable share of the screen.
+    function zoomToSpcWpcOutlookRisk() {
+        if (!reportingMap || !spcWpcOutlookLayer || !window.L) return;
+        let bounds = null;
+        spcWpcOutlookLayer.eachLayer(function(layer) {
+            if (!layer.getBounds) return;
+            const b = layer.getBounds();
+            if (!b || !b.isValid()) return;
+            if (bounds) bounds.extend(b); else bounds = window.L.latLngBounds(b.getSouthWest(), b.getNorthEast());
+        });
+        if (!bounds || !bounds.isValid()) return;
+        reportingMap.invalidateSize({ pan: false, animate: false });
+        const view = reportingMap.getBounds();
+        const viewW = view.getEast() - view.getWest(), viewH = view.getNorth() - view.getSouth();
+        const riskW = bounds.getEast() - bounds.getWest(), riskH = bounds.getNorth() - bounds.getSouth();
+        const bigEnough = viewW > 0 && viewH > 0 && (riskW / viewW >= 0.3 || riskH / viewH >= 0.3);
+        if (view.contains(bounds) && bigEnough) return;
+        reportingMap.fitBounds(bounds, { padding: [40, 40], maxZoom: 8 });
+    }
+
     async function loadSpcWpcOutlookOnMap() {
         clearTimeout(spcWpcOutlookRefreshTimer);
         if (!spcWpcOutlookVisible || !reportingMap || !spcWpcOutlookLayer ||
@@ -20607,6 +20655,10 @@
             const data = results[0];
             if (generation !== spcWpcOutlookGeneration || !spcWpcOutlookVisible) return;
             const drawn = renderSpcWpcOutlook(data, center, type, day, results[1]);
+            if (spcWpcOutlookZoomPending) {
+                spcWpcOutlookZoomPending = false;
+                if (drawn) zoomToSpcWpcOutlookRisk();
+            }
             if (drawn) setSpcWpcOutlookStatus('', null);
             else setSpcWpcOutlookStatus('No risk areas', {
                 title: (center === 'wpc' ? 'WPC' : 'SPC') + ' Day ' + day + ' Discussion',
@@ -20614,6 +20666,7 @@
             });
         } catch (error) {
             if (generation !== spcWpcOutlookGeneration) return;
+            spcWpcOutlookZoomPending = false;
             console.warn('[SkyMonitor] SPC/WPC outlook failed:', error);
             // Keep the discussion already shown if only a refresh failed.
             if (!refreshingSameView()) setSpcWpcOutlookStatus('Unavailable', null);
