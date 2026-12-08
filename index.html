@@ -13,23 +13,10 @@
             var historicalRadarPage = path === '/radar/historical';
             var tropicalRadarPage = path === '/radar/tropical';
             var radarPage = path === '/radar' || historicalRadarPage;
-            // The public tropical tracker shortcut follows the US hurricane
-            // season window requested by the reporting-map UI: May 15 through
-            // November 30, inclusive. Set this before the body paints so the
-            // shortcut never flashes during the off-season.
-            var now = new Date();
-            var month = now.getMonth();
-            var day = now.getDate();
-            var usHurricaneSeason =
-                (month === 4 && day >= 15) ||
-                (month >= 5 && month <= 9) ||
-                (month === 10 && day <= 30);
             window.SKYMONITOR_INFO_PAGE = infoPage;
             window.SKYMONITOR_RADAR_PAGE = radarPage;
             window.SKYMONITOR_HISTORICAL_RADAR_PAGE = historicalRadarPage;
             window.SKYMONITOR_TROPICAL_PAGE = tropicalRadarPage;
-            window.SKYMONITOR_US_HURRICANE_SEASON = usHurricaneSeason;
-            if (usHurricaneSeason) document.documentElement.classList.add('us-hurricane-season');
             window.SKYMONITOR_INFO_KIND = path === '/privacy' ? 'privacy' :
                 (path === '/about-custom-alerts' ? 'custom-alerts' : '');
             var infoPaths = { '/privacy': true, '/about-custom-alerts': true };
@@ -87,6 +74,14 @@
                     ? 'Historical Radar · SkyMonitor'
                     : 'Live Reporting Map · SkyMonitor';
             }
+            try {
+                var isIOSWebKit = /iPhone|iPod|iPad/i.test(navigator.userAgent || '') ||
+                    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+                window.SKYMONITOR_IOS_WEBKIT = isIOSWebKit;
+                if (isIOSWebKit) {
+                    document.documentElement.classList.add('ios-webkit');
+                }
+            } catch (e) {}
             // Returning from an informational page is a normal in-app
             // navigation, not a cold start. Hide the launch splash before the
             // body is painted so it never flashes during the handoff.
@@ -334,7 +329,7 @@
             display: none !important;
         }
         html.radar-route #reporting-map .leaflet-control-attribution {
-            display: none !important;
+            display: block !important;
         }
         #reporting-map-info {
             min-width: 0;
@@ -377,13 +372,7 @@
             display: none !important;
         }
         html.radar-route #reporting-map-attribution-fullscreen {
-            display: table;
-            position: fixed;
-            right: 0;
-            bottom: 0;
-            z-index: 2000;
-            margin: 0;
-            pointer-events: auto;
+            display: none !important;
         }
         html.radar-route #open-radar-btn {
             display: none !important;
@@ -738,6 +727,7 @@
             color: #91a5b4;
             font-size: 0.82em;
         }
+        #tropical-route-status { display: none !important; }
         #tropical-route-status {
             position: absolute;
             z-index: 900;
@@ -1144,10 +1134,9 @@
             background: rgba(79,195,247,0.15); cursor: pointer;
         }
         #open-tropical-tracker-btn img { display: block; width: 19px; height: 19px; object-fit: contain; }
-        /* The tropical shortcut is available only from the fullscreen map
-           and only during the requested US hurricane-season window. */
+        /* The tropical shortcut is available year-round from the fullscreen map. */
         #open-tropical-tracker-btn { display: none !important; }
-        html.radar-route.us-hurricane-season #open-tropical-tracker-btn {
+        html.radar-route #open-tropical-tracker-btn {
             display: inline-flex !important;
         }
         #reporting-map-card .toolkit-header > div > button,
@@ -1188,6 +1177,26 @@
             height: 28px;
             min-height: 28px;
             padding: 4px !important;
+        }
+        /* Refresh feedback: the arrow turns once whenever the map starts
+           reloading, whether that came from the refresh button or from a
+           timer. Only the glyph rotates, so the button box never moves. */
+        #reporting-map-refresh-icon,
+        #tropical-route-refresh-icon {
+            display: inline-block;
+            transform-origin: 50% 50%;
+        }
+        @keyframes skymonitor-refresh-spin {
+            from { transform: rotate(0deg); }
+            to { transform: rotate(360deg); }
+        }
+        .skymonitor-refresh-spin {
+            animation: skymonitor-refresh-spin 0.8s cubic-bezier(0.4, 0.0, 0.2, 1) 1;
+        }
+        @media (prefers-reduced-motion: reduce) {
+            .skymonitor-refresh-spin {
+                animation: none;
+            }
         }
         html.radar-route #reporting-map-title,
         html.tropical-route #tropical-route-title {
@@ -1741,7 +1750,12 @@
             animation: reporting-alert-spin 0.8s linear infinite;
         }
         @keyframes reporting-alert-spin { to { transform: rotate(360deg); } }
-        #reporting-map .leaflet-control-attribution { font-size: 9px !important; line-height: 1.2 !important; }
+        #reporting-map .leaflet-control-attribution { font-size: 9px !important; line-height: 1.2 !important; white-space: nowrap; }
+        #reporting-map .leaflet-control-attribution { background: rgba(255,255,255,0.8) !important; color: #333 !important; }
+        #reporting-map .leaflet-control-attribution a { color: #0078a8 !important; }
+        #reporting-map.reporting-map-night .leaflet-control-attribution { background: rgba(2,8,14,0.72) !important; color: #b4c2cc !important; }
+        #reporting-map.reporting-map-night .leaflet-control-attribution a { color: #7dd3fc !important; }
+        #reporting-map .leaflet-attribution-flag { display: inline !important; width: 1em; height: 0.6669em; vertical-align: baseline !important; }
         #reporting-map .leaflet-overlay-pane path.nws-emergency-boundary {
             stroke-width: 4px !important;
             stroke-dasharray: 10 8 !important;
@@ -2237,8 +2251,27 @@
             box-shadow: 0 0 0 1px rgba(255,255,255,0.9);
             transform: translateX(-50%);
         }
+        #reporting-map .leaflet-reporting-radar-pane img.leaflet-tile,
+        html.ios-webkit #reporting-map img.leaflet-tile {
+            /* Leaflet 1.9.4 sets mix-blend-mode: plus-lighter on img.leaflet-tile.
+               On iOS/iPadOS Safari WebKit, plus-lighter corrupts compositing of
+               semi-transparent radar tiles so portions vanish until dragged. */
+            mix-blend-mode: normal !important;
+        }
+        #reporting-map .leaflet-reporting-radar-pane .leaflet-tile-container {
+            /* Override Leaflet's legacy 1600x1600 Safari container hack and
+               avoid holding oversized persistent GPU backing tiles per radar frame. */
+            width: auto;
+            height: auto;
+            will-change: auto;
+        }
         #reporting-map .leaflet-layer.radar-frame-tile-layer {
             transition: opacity 150ms linear;
+        }
+        html.ios-webkit #reporting-map .leaflet-layer.radar-frame-tile-layer {
+            /* Hardware opacity transitions on layers containing transformed tile
+               images frequently drop backing tiles on iOS/iPadOS WebKit. */
+            transition: none !important;
         }
         @media (prefers-reduced-motion: reduce) {
             #reporting-map .leaflet-layer.radar-frame-tile-layer {
@@ -2772,6 +2805,195 @@
             #all-alerts-catalog-list { padding-left: 10px; padding-right: 10px; }
             .all-alerts-type-row { min-height: 45px; padding-left: 9px; padding-right: 9px; }
         }
+            #reporting-map .leaflet-top.leaflet-left { width: 100%; pointer-events: none; }
+        #reporting-map .map-location-search {
+            display: none;
+            position: absolute;
+            top: 10px;
+            left: 56px;
+            z-index: 1005;
+            margin: 0 !important;
+            float: none !important;
+            clear: none !important;
+            width: min(280px, calc(100% - 78px));
+            max-width: 280px;
+            min-width: 0;
+            font-family: system-ui, -apple-system, sans-serif;
+            pointer-events: auto;
+        }
+
+        html.radar-route #reporting-map .map-location-search {
+            display: block;
+        }
+
+        #reporting-map .leaflet-touch .map-location-search {
+            left: 64px;
+            width: min(280px, calc(100% - 86px));
+        }
+
+        #reporting-map .map-location-search-bar {
+            display: flex;
+            align-items: center;
+            height: 28px;
+            box-sizing: border-box;
+            border: 1px solid #555;
+            border-radius: 4px;
+            background: rgba(51, 51, 51, 0.96);
+            box-shadow: 0 1px 5px rgba(0, 0, 0, 0.65);
+            overflow: hidden;
+            transition: border-color 0.15s ease, box-shadow 0.15s ease;
+        }
+
+        #reporting-map .leaflet-touch .map-location-search-bar {
+            height: 34px;
+            border: 2px solid rgba(0, 0, 0, 0.25);
+            background-clip: padding-box;
+            box-shadow: none;
+        }
+
+        #reporting-map .map-location-search-bar:focus-within {
+            border-color: #7cc4ff;
+            box-shadow: 0 0 0 2px rgba(124, 196, 255, 0.22);
+        }
+
+        #reporting-map .map-location-search-submit,
+        #reporting-map .map-location-search-clear {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            width: 28px;
+            height: 100%;
+            margin: 0;
+            padding: 0;
+            border: 0;
+            border-radius: 0;
+            background: transparent;
+            color: #c8d3dc;
+            font-size: 14px;
+            font-weight: 600;
+            line-height: 1;
+            flex: 0 0 28px;
+            cursor: pointer;
+            transition: background 0.15s ease, color 0.15s ease;
+        }
+
+        #reporting-map .leaflet-touch .map-location-search-submit,
+        #reporting-map .leaflet-touch .map-location-search-clear {
+            width: 30px;
+            flex-basis: 30px;
+        }
+
+        #reporting-map .map-location-search-submit:hover,
+        #reporting-map .map-location-search-clear:hover {
+            background: #444;
+            color: #fff;
+        }
+
+        #reporting-map .map-location-search-clear[hidden] {
+            display: none;
+        }
+
+        #reporting-map .map-location-search-input {
+            flex: 1 1 auto;
+            min-width: 0;
+            width: 100%;
+            height: 100%;
+            margin: 0;
+            padding: 0 6px 0 2px;
+            border: 0 !important;
+            border-radius: 0 !important;
+            background: transparent !important;
+            color: #fff;
+            font: 500 13px/1 system-ui, -apple-system, sans-serif;
+            box-sizing: border-box;
+        }
+
+        #reporting-map .map-location-search-input::placeholder {
+            color: #a9b5bf;
+            font-weight: 400;
+        }
+
+        #reporting-map .map-location-search-input:focus {
+            outline: none;
+            border-color: transparent !important;
+        }
+
+        #reporting-map .map-location-search-results {
+            margin-top: 5px;
+            border: 1px solid #555;
+            border-radius: 6px;
+            background: rgba(34, 38, 43, 0.98);
+            box-shadow: 0 10px 26px rgba(0, 0, 0, 0.52);
+            overflow: hidden;
+        }
+
+        #reporting-map .map-location-search-results[hidden] {
+            display: none;
+        }
+
+        #reporting-map .map-location-search-status {
+            padding: 9px 11px;
+            color: #b8c4ce;
+            font-size: 12px;
+            line-height: 1.35;
+        }
+
+        #reporting-map .map-location-search-status.is-error {
+            color: #ffaaa2;
+        }
+
+        #reporting-map .map-location-search-list {
+            margin: 0;
+            padding: 0;
+            list-style: none;
+        }
+
+        #reporting-map .map-location-search-option {
+            display: flex;
+            flex-direction: column;
+            align-items: flex-start;
+            gap: 2px;
+            width: 100%;
+            margin: 0;
+            padding: 8px 11px;
+            border: 0;
+            border-top: 1px solid rgba(255, 255, 255, 0.08);
+            border-radius: 0;
+            background: transparent;
+            color: #fff;
+            text-align: left;
+            font-size: 13px;
+            font-weight: 400;
+            line-height: 1.3;
+            cursor: pointer;
+            transition: background 0.12s ease;
+        }
+
+        #reporting-map .map-location-search-list li:first-child .map-location-search-option {
+            border-top: 0;
+        }
+
+        #reporting-map .map-location-search-option:hover,
+        #reporting-map .map-location-search-option.is-active,
+        #reporting-map .map-location-search-option:focus-visible {
+            background: rgba(93, 180, 245, 0.2);
+            outline: none;
+        }
+
+        #reporting-map .map-location-search-primary {
+            color: #fff;
+            font-size: 13px;
+            font-weight: 600;
+            line-height: 1.25;
+        }
+
+        #reporting-map .map-location-search-secondary {
+            color: #aebdca;
+            font-size: 11.5px;
+            line-height: 1.3;
+        }
+
+
     </style>
 
     <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
@@ -2800,7 +3022,7 @@
             <span id="tropical-route-title">TROPICAL TRACKER</span>
             <div class="tropical-route-header-actions">
                 <button id="tropical-route-refresh" class="tropical-route-icon-btn" type="button"
-                        onclick="loadTropicalRouteData(true)" title="Refresh" aria-label="Refresh">&#8635;</button>
+                        onclick="loadTropicalRouteData(true)" title="Refresh" aria-label="Refresh"><span id="tropical-route-refresh-icon">&#8635;</span></button>
                 <button id="tropical-route-settings-btn" class="tropical-route-icon-btn" type="button"
                         onclick="toggleTropicalSettings()" title="Map layers" aria-label="Map layers" aria-expanded="false">&#9881;&#65039;</button>
                 <button id="tropical-route-back" class="tropical-route-icon-btn" type="button"
@@ -2833,7 +3055,7 @@
                    onclick="if (tropicalRouteMap) tropicalRouteMap.zoomOut(); return false;"
                    aria-label="Zoom out" title="Zoom out">−</a>
             </div>
-            <div id="tropical-route-status" role="status" aria-live="polite"></div>
+            <div id="tropical-route-status" role="status" aria-live="polite" hidden style="display:none !important;"></div>
             <div id="tropical-route-details" hidden>
                 <button id="tropical-route-details-close" type="button"
                     onclick="event.stopPropagation(); closeTropicalRouteDetails()"
@@ -3461,7 +3683,7 @@
     <!-- SPECS TAB -->
     <div id="specs-tab" class="tab-content">
         <div id="station-intel-box" class="toolkit-box">
-            <div class="toolkit-header"><span>&#128225; STATION INTEL</span></div>
+            <div class="toolkit-header"><span>&#128225; STATION INFO</span></div>
             <!-- shown only in Advanced mode -->
             <div style="font-family:monospace; font-size:0.85em; color:#ddd; line-height:1.6;">
                 <div><b>Station Name:</b> <span id="meta-name" style="color:var(--accent);">--</span></div>
@@ -3639,7 +3861,7 @@
                         <img src="/icons/wu/2.svg" alt="" aria-hidden="true">
                     </button>
                     <button id="historical-radar-clock-button" type="button" onclick="openHistoricalRadarPicker()" title="Choose historical radar time" aria-label="Choose historical radar time">&#128336;</button>
-                    <button onclick="refreshReportingMap()" style="background:rgba(79,195,247,0.15); border:1px solid var(--primary); color:var(--primary); padding:4px 11px; border-radius:6px; font-size:0.8em; cursor:pointer;" title="Refresh">&#8635;</button>
+                    <button id="reporting-map-refresh-btn" onclick="refreshReportingMap()" style="background:rgba(79,195,247,0.15); border:1px solid var(--primary); color:var(--primary); padding:4px 11px; border-radius:6px; font-size:0.8em; cursor:pointer;" title="Refresh" aria-label="Refresh"><span id="reporting-map-refresh-icon">&#8635;</span></button>
                     <button id="map-settings-btn" onclick="toggleMapSettings()" style="background:rgba(79,195,247,0.15); border:1px solid var(--primary); color:var(--primary); padding:4px 10px; border-radius:6px; font-size:0.8em; cursor:pointer;" title="Map layers">&#9881;&#65039;</button>
                     <button id="open-radar-btn" onclick="openRadarRoute()" style="background:rgba(0,230,118,0.14); border:1px solid #00e676; color:#00e676; padding:4px 10px; border-radius:6px; font-size:0.8em; cursor:pointer;" title="Open fullscreen live reporting map">&#x26F6;</button>
                     <button id="close-radar-btn" onclick="closeRadarRoute()" style="display:none; background:rgba(244,67,54,0.16); border:1px solid #ef5350; color:#ff6b61; padding:4px 10px; border-radius:6px; font-size:0.8em; cursor:pointer;" title="Return to SkyMonitor" aria-label="Return to SkyMonitor">&#x26F6;</button>
@@ -3939,7 +4161,7 @@
                     if (v !== null) set(S.settings, k, v);
                 });
                 set(S.settings, '__migrated_v1', true);
-            });
+            }).catch(function() {});
         }
         return { get: get, set: set, S: S, migrate: migrate };
     })();
@@ -6475,6 +6697,8 @@
         return false;
     }
 
+    // Keep custom-card state through the official renderer's intermediate rebuild.
+    let customAlertViewState = null;
     // v1.0.4 FIX: Button BEFORE text div; proper HTML bullet rendering
     function captureAlertViewState() {
         const state = {
@@ -6483,6 +6707,25 @@
             expanded: {},
             innerScroll: {}
         };
+        const customCards = document.querySelectorAll('.custom-skymonitor-hazard .alert-full-text');
+        if (customCards.length) {
+            customAlertViewState = { pageX: state.pageX, pageY: state.pageY, expanded: {}, innerScroll: {} };
+            customCards.forEach(function(el) {
+                if (!el.id) return;
+                const id = el.id.replace('full-', '');
+                customAlertViewState.expanded[id] = el.style.display === 'block';
+                customAlertViewState.innerScroll[id] = el.scrollTop;
+            });
+        } else if (customAlertViewState) {
+            // An official feed can temporarily remove custom cards before their
+            // own feed returns; do not replace their saved state with an empty one.
+            state.pageX = customAlertViewState.pageX;
+            state.pageY = customAlertViewState.pageY;
+        }
+        if (customAlertViewState) {
+            Object.assign(state.expanded, customAlertViewState.expanded);
+            Object.assign(state.innerScroll, customAlertViewState.innerScroll);
+        }
         document.querySelectorAll('.alert-full-text').forEach(function(el) {
             if (el.style.display === 'block' && el.id) {
                 const id = el.id.replace('full-', '');
@@ -6497,6 +6740,7 @@
         if (!state) return;
         const restoreExpanded = function() {
             Object.keys(state.expanded || {}).forEach(function(id) {
+                if (!state.expanded[id]) return;
                 const el = document.getElementById('full-' + id);
                 const btn = document.getElementById('btn-' + id);
                 if (!el || !btn) return;
@@ -6529,6 +6773,7 @@
         const expanded = el.style.display === 'block';
         el.style.display = expanded ? 'none' : 'block';
         btn.textContent = expanded ? '\u25bc Show more' : '\u25b2 Show less';
+        captureAlertViewState();
     }
 
     // v1.0.4 FIX: NWS text rendered as HTML with bullet lists
@@ -6583,8 +6828,8 @@
             setTimeout(fitReportingMapTitle, 0);
         }
         if (tabId !== 'severe') {
-            document.querySelectorAll('.alert-full-text').forEach(el => { el.style.display = 'none'; });
-            document.querySelectorAll('.alert-expand-btn').forEach(btn => { btn.textContent = '\u25bc Show more'; });
+            document.querySelectorAll('.alert-full-text').forEach(el => { if (!el.closest('.custom-skymonitor-hazard')) el.style.display = 'none'; });
+            document.querySelectorAll('.alert-expand-btn').forEach(btn => { if (!btn.closest('.custom-skymonitor-hazard')) btn.textContent = '\u25bc Show more'; });
         }
         if (tabId === 'specs') {
             drawOrbit();
@@ -6718,6 +6963,7 @@
         // Prevent the previous location's TWC forecast from driving the score
         // while the new daily forecast is loading.
         window.twcForecastData = null;
+        window._twcRenderedKey = '';
         twcMaxFeelsLike = null;
         var _outdoorBox = document.getElementById('outdoor-score-box');
         if (_outdoorBox) _outdoorBox.style.display = 'none';
@@ -7682,6 +7928,64 @@
         });
     }
 
+    // A fetch resolves when headers arrive, not when its JSON body finishes.
+    // Forecast deadlines must cover BOTH phases, even if abort is ignored.
+    function _weatherFetchJSON(url, options, timeoutMs) {
+        options = Object.assign({}, options || {});
+        var controller = typeof AbortController === 'function' ? new AbortController() : null;
+        var parentSignal = options.signal;
+        var timer;
+        var onAbort;
+        var deadline = new Promise(function(_, reject) {
+            onAbort = function() {
+                if (controller) controller.abort();
+                var error = new Error('Weather JSON request aborted');
+                error.name = 'AbortError';
+                reject(error);
+            };
+            if (parentSignal) {
+                if (parentSignal.aborted) onAbort();
+                else parentSignal.addEventListener('abort', onAbort, { once: true });
+            }
+            timer = setTimeout(function() {
+                if (controller) controller.abort();
+                reject(new Error('Weather JSON request timed out after ' + timeoutMs + 'ms'));
+            }, timeoutMs);
+        });
+        if (controller) options.signal = controller.signal;
+        var request = Promise.resolve().then(function() {
+            if (parentSignal && parentSignal.aborted) throw new Error('Weather request aborted');
+            return _weatherFetch(url, options);
+        }).then(function(res) {
+            if (!res.ok) throw new Error('Weather request HTTP ' + res.status);
+            return res.json();
+        });
+        return Promise.race([request, deadline]).finally(function() {
+            clearTimeout(timer);
+            if (parentSignal) parentSignal.removeEventListener('abort', onAbort);
+        });
+    }
+
+    // Retries a request on network errors, timeouts, 429 and 5xx responses.
+    // Used for feeds that are reliable but occasionally drop a single request.
+    async function _weatherFetchRetry(url, options, timeouts) {
+        timeouts = timeouts && timeouts.length ? timeouts : [9000, 12000, 15000];
+        var lastError = null;
+        for (var i = 0; i < timeouts.length; i++) {
+            if (i > 0) await new Promise(function(r) { setTimeout(r, 1200 * i * i + 800); });
+            try {
+                var res = await _weatherFetch(url, options, timeouts[i]);
+                if (res.ok) return res;
+                lastError = new Error('HTTP ' + res.status);
+                if (res.status < 500 && res.status !== 429 && res.status !== 408) return res;
+            } catch (e) {
+                lastError = e;
+                if (options && options.signal && options.signal.aborted) throw e;
+            }
+        }
+        throw lastError || new Error('Request failed');
+    }
+
     async function fetchWUMulti(latP, lonP, signal) {
         // Weather.com credentials and the station fan-out now stay in the Worker.
         // This is awaited before the authoritative current-observation pass
@@ -8614,6 +8918,7 @@
     async function renderMeteoAlarmAlerts(stack, banner) {
         const alerts = window.meteoAlarmAlerts || [];
         if (!alerts.length) {
+            captureAlertViewState();
             stack.innerHTML = "<div style='opacity:0.5; padding:20px;'>No active hazards.</div>";
             banner.style.display = 'none';
             return;
@@ -8740,6 +9045,7 @@
     async function renderPirateAlerts(stack, banner) {
         const alerts = window.pirateAlerts || [];
         if (!alerts.length) {
+            captureAlertViewState();
             stack.innerHTML = "<div style='opacity:0.5; padding:20px;'>No active hazards.</div>";
             banner.style.display = 'none';
             return;
@@ -8898,6 +9204,7 @@
                     // An empty official response is a legitimate no-alert
                     // result. Never advance from an official provider to
                     // PirateWeather here.
+                    captureAlertViewState();
                     stack.innerHTML = '';
                     checklist.style.display = 'none';
                     banner.style.display = 'none';
@@ -12154,14 +12461,15 @@
     // Share the optional TWC/OpenWeather request rather than starting duplicate provider calls.
     async function getWeatherEnrichment() {
         if (_enrichmentPromise) return _enrichmentPromise;
-        var enrichmentPromise = _weatherFetch(WEATHER_WORKER_URL + '/api/weather/enrichment?lat=' +
-            encodeURIComponent(lat) + '&lon=' + encodeURIComponent(lon), {
+        var target = { generation: weatherLoadGeneration, lat: lat, lon: lon };
+        var enrichmentPromise = _weatherFetchJSON(WEATHER_WORKER_URL + '/api/weather/enrichment?lat=' +
+            encodeURIComponent(target.lat) + '&lon=' + encodeURIComponent(target.lon), {
                 signal: window._weatherRequestController ? window._weatherRequestController.signal : undefined
-            }, 12000).then(function(res) {
-                if (!res.ok) throw new Error('Weather enrichment ' + res.status);
-                return res.json();
-            }).then(function(data) {
-                window._fastProviderData = Object.assign({}, window._fastProviderData || {}, data);
+            }, 12000).then(function(data) {
+                if (_twcTargetIsCurrent(target)) {
+                    window._fastProviderData = Object.assign({}, window._fastProviderData || {}, data);
+                    window._fastProviderKey = target.lat + ',' + target.lon;
+                }
                 return data;
             }).catch(function() {
                 // Do not keep a failed request as the shared answer; the next
@@ -15316,8 +15624,8 @@
         } catch (e) {}
 
         if (_wpcMpdRequest) return _wpcMpdRequest;
-        _wpcMpdRequest = _weatherFetch(WEATHER_WORKER_URL + '/api/weather/mpd?lat=' +
-            encodeURIComponent(lat) + '&lon=' + encodeURIComponent(lon), undefined, 9000)
+        _wpcMpdRequest = _weatherFetchRetry(WEATHER_WORKER_URL + '/api/weather/mpd?lat=' +
+            encodeURIComponent(lat) + '&lon=' + encodeURIComponent(lon), undefined)
             .then(function(res) {
                 if (!res.ok) throw new Error('WPC MPD Worker ' + res.status);
                 return res.json();
@@ -15347,7 +15655,7 @@
         let riskHtml = ''; let hasRisk = false;
         async function checkArcGIS(url) {
             try {
-                const res = await _weatherFetch(url, undefined, 9000); if (!res.ok) return null;
+                const res = await _weatherFetchRetry(url, undefined); if (!res.ok) return null;
                 const data = await res.json();
                 if (data && data.features && data.features.length > 0) return data.features[0].attributes;
             } catch(e) {}
@@ -15516,7 +15824,7 @@
     // loaded. That used to leave the error message up until a full reload.
     // Now the forecast is retried right away, then again in the background,
     // and the message offers a Try again button.
-    const TWC_RECOVERY_DELAYS_MS = [5000, 15000, 45000, 120000];
+    const TWC_RECOVERY_DELAYS_MS = [1500, 3000, 5000, 8000, 12000, 20000];
     let _twcRecoveryTimer = null;
     let _twcRecoveryAttempt = 0;
     let _twcRecoveryTarget = null;
@@ -15537,18 +15845,16 @@
         var reqLat = lat;
         var reqLon = lon;
         var key = reqLat + ',' + reqLon;
-        if (_twcRetryRequest && _twcRetryRequest.key === key) return _twcRetryRequest.promise;
-        var promise = _weatherFetch(WEATHER_WORKER_URL + '/api/weather/enrichment?lat=' +
-            encodeURIComponent(reqLat) + '&lon=' + encodeURIComponent(reqLon) + '&retry=twc', {
-                signal: window._weatherRequestController ? window._weatherRequestController.signal : undefined
-            }, 12000).then(function(res) {
-                if (!res.ok) throw new Error('TWC forecast retry ' + res.status);
-                return res.json();
-            }).then(function(payload) {
+        if (_twcRetryRequest && _twcRetryRequest.key === key &&
+            Date.now() - _twcRetryRequest.startedAt < 16000) return _twcRetryRequest.promise;
+        var promise = _weatherFetchJSON(WEATHER_WORKER_URL + '/api/weather/enrichment?lat=' +
+            encodeURIComponent(reqLat) + '&lon=' + encodeURIComponent(reqLon) + '&retry=twc&_=' + Date.now(),
+            undefined, 15000).then(function(payload) {
                 var data = payload && payload.twc;
                 if (!_twcForecastLooksUsable(data)) return null;
                 if (reqLat === lat && reqLon === lon) {
                     window._fastProviderData = Object.assign({}, window._fastProviderData || {}, { twc: data });
+                    window._fastProviderKey = key;
                 }
                 return data;
             }).catch(function() {
@@ -15556,7 +15862,7 @@
             }).finally(function() {
                 if (_twcRetryRequest && _twcRetryRequest.promise === promise) _twcRetryRequest = null;
             });
-        _twcRetryRequest = { key: key, promise: promise };
+        _twcRetryRequest = { key: key, promise: promise, startedAt: Date.now() };
         return promise;
     }
 
@@ -15571,24 +15877,17 @@
     function _showTWCForecastUnavailable(retrying) {
         var container = document.getElementById('twc-daily-forecast');
         if (!container) return;
-        var wrap = document.createElement('div');
-        wrap.style.cssText = 'display:flex; flex-direction:column; align-items:flex-start; gap:8px; white-space:normal;';
-        var message = document.createElement('div');
-        message.textContent = retrying
-            ? 'Daily forecast data is temporarily unavailable. Retrying automatically… (Code: WX-503-UNAVAILABLE)'
-            : 'Daily forecast data is temporarily unavailable. Please try again later. (Code: WX-503-UNAVAILABLE)';
-        var button = document.createElement('button');
-        button.type = 'button';
-        button.textContent = 'Try again';
-        button.style.cssText = 'padding:5px 12px; border-radius:8px; border:1px solid rgba(79,195,247,0.45); background:rgba(79,195,247,0.12); color:#d8e2e9; font-size:0.85em; cursor:pointer;';
-        button.addEventListener('click', function() { _retryTWCForecastNow(); });
-        wrap.appendChild(message);
-        wrap.appendChild(button);
-        container.replaceChildren(wrap);
+        // Never erase a working forecast during a same-location refresh.
+        if (window._twcRenderedKey === lat + ',' + lon && container.querySelector('.forecast-card')) return;
+        container.setAttribute('role', 'status');
+        container.setAttribute('aria-live', 'polite');
+        container.setAttribute('aria-busy', 'true');
+        container.textContent = 'Loading daily forecast…';
     }
 
     function _applyTWCForecast(d) {
         renderTWCForecast(d);
+        window._twcRenderedKey = lat + ',' + lon;
         // Only cache the fields actually used by renderTWCForecast / openTWCDetailModal
         var _dp = d.daypart && d.daypart[0];
         var _slimTwc = {
@@ -15637,7 +15936,13 @@
                                   /thunder|t-storm|tstm/.test(_tonightPhrase);
         // Icons are now hosted locally at icons/wu/{n}.svg and pre-cached by the
         // service worker during install — no data-URL conversion needed.
-        SkyDB.set(SkyDB.S.weather, 'twc_forecast', { ts: Date.now(), data: _slimTwc });
+        // Optional offline storage must not turn a displayed forecast into a
+        // failed load (including IndexedDB rejections in private browsing).
+        try {
+            Promise.resolve(SkyDB.set(SkyDB.S.weather, 'twc_forecast', {
+                ts: Date.now(), data: _slimTwc
+            })).catch(function() {});
+        } catch(e) {}
     }
 
     function _scheduleTWCRecovery(target) {
@@ -15645,12 +15950,8 @@
         _twcRecoveryTarget = target;
         if (_twcRecoveryTimer !== null) clearTimeout(_twcRecoveryTimer);
         _twcRecoveryTimer = null;
-        if (_twcRecoveryAttempt >= TWC_RECOVERY_DELAYS_MS.length) {
-            _showTWCForecastUnavailable(false);
-            return;
-        }
         _showTWCForecastUnavailable(true);
-        var delay = TWC_RECOVERY_DELAYS_MS[_twcRecoveryAttempt++];
+        var delay = TWC_RECOVERY_DELAYS_MS[Math.min(_twcRecoveryAttempt++, TWC_RECOVERY_DELAYS_MS.length - 1)];
         _twcRecoveryTimer = setTimeout(function() {
             _twcRecoveryTimer = null;
             _runTWCRecovery();
@@ -15673,11 +15974,14 @@
         _fetchTWCForecastRetry().then(function(data) {
             if (!_twcTargetIsCurrent(target)) return;
             if (data) {
-                _cancelTWCRecovery();
                 _applyTWCForecast(data);
+                _cancelTWCRecovery();
             } else {
                 _scheduleTWCRecovery(target);
             }
+        }).catch(function() {
+            // Rendering can fail too; recovery must never silently stop.
+            if (_twcTargetIsCurrent(target)) _scheduleTWCRecovery(target);
         });
     }
 
@@ -15690,7 +15994,7 @@
         _twcRecoveryAttempt = 0;
         _twcRecoveryTarget = target;
         var container = document.getElementById('twc-daily-forecast');
-        if (container) container.textContent = 'Loading daily forecast…';
+        if (container) _showTWCForecastUnavailable(true);
         _runTWCRecovery();
     }
 
@@ -15704,14 +16008,57 @@
         setTimeout(_resumeTWCRecoveryIfWaiting, 1500);
     });
 
+    // Daily forecast watchdog: whatever happens to an individual load
+    // (superseded, aborted, empty enrichment), keep fetching until the
+    // forecast for the current location is on screen.
+    var _twcWatchdogBusy = false;
+    var _twcWatchdogNext = 0;
+    var _twcWatchdogFails = 0;
+    var _twcWatchdogKey = '';
+    function _twcEnsureLoaded() {
+        if (_twcWatchdogBusy || _isOffline || document.visibilityState === 'hidden') return;
+        if (lat == null || lon == null || !isFinite(Number(lat)) || !isFinite(Number(lon))) return;
+        var key = lat + ',' + lon;
+        var container = document.getElementById('twc-daily-forecast');
+        if (!container) return;
+        var rendered = window._twcRenderedKey === key && window.twcForecastData &&
+            container.querySelector('.forecast-card') !== null;
+        if (rendered) { _twcWatchdogFails = 0; return; }
+        if (_twcWatchdogKey !== key) { _twcWatchdogKey = key; _twcWatchdogFails = 0; _twcWatchdogNext = Date.now() + 6000; }
+        if (Date.now() < _twcWatchdogNext) return;
+        if (!container.children.length && !container.textContent.trim()) {
+            container.textContent = 'Loading daily forecast\u2026';
+        }
+        _twcWatchdogBusy = true;
+        var cached = window._fastProviderData && window._fastProviderData.twc;
+        var p = (_twcForecastLooksUsable(cached) && window._fastProviderKey === key)
+            ? Promise.resolve(cached) : _fetchTWCForecastRetry();
+        p.then(function(data) {
+            if (data && key === lat + ',' + lon) {
+                try { _applyTWCForecast(data); _cancelTWCRecovery(); _twcWatchdogFails = 0; return; }
+                catch (e) { console.warn('[SkyMonitor] Daily forecast render failed:', e); }
+            }
+            _twcWatchdogFails++;
+            _twcWatchdogNext = Date.now() + Math.min(20000, 2000 * _twcWatchdogFails);
+        }).catch(function() {
+            _twcWatchdogFails++;
+            _twcWatchdogNext = Date.now() + Math.min(20000, 2000 * _twcWatchdogFails);
+        }).finally(function() { _twcWatchdogBusy = false; });
+    }
+    setInterval(_twcEnsureLoaded, 2000);
+    document.addEventListener('visibilitychange', function() { _twcWatchdogNext = 0; setTimeout(_twcEnsureLoaded, 300); });
+    window.addEventListener('online', function() { _twcWatchdogNext = 0; setTimeout(_twcEnsureLoaded, 1500); });
+
     // ——— TWC FORECAST (v1.0.4: removed windPhrase/precipType/thunderCat; added swipe) ———
     async function fetchTWCForecast() {
         var target = { generation: weatherLoadGeneration, lat: lat, lon: lon };
         _cancelTWCRecovery();
+        _showTWCForecastUnavailable(true);
         try {
             const enrichment = await getWeatherEnrichment();
             let d = (enrichment && enrichment.twc) ||
-                (window._fastProviderData && window._fastProviderData.twc);
+                (window._fastProviderKey === target.lat + ',' + target.lon &&
+                    window._fastProviderData && window._fastProviderData.twc);
             if (!_twcForecastLooksUsable(d)) {
                 if (!_twcTargetIsCurrent(target)) return;
                 // One immediate retry of TWC alone before showing an error.
@@ -15719,6 +16066,7 @@
             }
             if (!_twcTargetIsCurrent(target)) return;
             if (!d) throw new Error('TWC data not included in enrichment response');
+            window._fastProviderKey = target.lat + ',' + target.lon;
             _applyTWCForecast(d);
         } catch(e) {
             if (!_twcTargetIsCurrent(target)) return;
@@ -16658,13 +17006,14 @@
     }
 
     function renderTWCForecast(data) {
-        window.twcForecastData = data;
-        const cont = document.getElementById('twc-daily-forecast'); cont.innerHTML = '';
-        if (!data || !Array.isArray(data.dayOfWeek) || !data.dayOfWeek.length || !data.daypart || !Array.isArray(data.daypart[0].iconCode)) {
-            cont.textContent =
-                'Daily forecast data is temporarily unavailable. Please try again later. (Code: WX-503-UNAVAILABLE)';
-            return;
+        const cont = document.getElementById('twc-daily-forecast');
+        if (!cont) throw new Error('Daily forecast container is missing');
+        if (!_twcForecastLooksUsable(data)) {
+            _showTWCForecastUnavailable(true);
+            throw new Error('Daily forecast payload is incomplete');
         }
+        // Build off-screen first. A failed update must not clear good cards.
+        const cards = document.createDocumentFragment();
         const daypart = data.daypart[0];
         // Store today's daytime max feels-like for use in Outdoor Score
         (function() {
@@ -16679,7 +17028,7 @@
         })();
         // TWC is the sole source for Outdoor Score. The separate hourly feed
         // must not be used to calculate it.
-        computeOutdoorScore();
+        // Publish the cards before running any dependent/optional widgets.
         // Store rain/mixed-liquid QPF totals for the Flood Outlook. TWC's qpf
         // is liquid-equivalent and can be nonzero during snow-only forecasts;
         // those days should not contribute snowfall to a flood outlook.
@@ -16688,7 +17037,6 @@
             if (_twcSnowOnlyForFloodSlots(daypart, slots)) return 0;
             return (daypart.qpf?.[slots[0]] ?? 0) + (daypart.qpf?.[slots[1]] ?? 0);
         });
-        computeFloodOutlook();
         for (let i = 0; i < data.dayOfWeek.length; ++i) {
             const baseIdx = i * 2;
             const iconNum = daypart.iconCode?.[baseIdx] ?? daypart.iconCode?.[baseIdx + 1];
@@ -16714,9 +17062,17 @@
             if (severeKeywords.some(function(kw) { return dayNarr.includes(kw) || nightNarr.includes(kw); })) {
                 card.insertAdjacentHTML('beforeend', '<div style="position:absolute;top:6px;right:8px;color:#ff1744;font-size:1.1em;font-weight:900;line-height:1;animation:severePulse 2.8s ease-in-out infinite;" title="Severe weather possible">!</div>');
             }
-            cont.appendChild(card);
+            cards.appendChild(card);
         }
+        cont.replaceChildren(cards);
+        cont.setAttribute('aria-busy', 'false');
+        window.twcForecastData = data;
+        window._twcRenderedKey = lat + ',' + lon;
 
+        // These widgets must never prevent the Daily Forecast from appearing.
+        try { computeOutdoorScore(); } catch(e) { console.warn('[SkyMonitor] Outdoor score update failed'); }
+        try { computeFloodOutlook(); } catch(e) { console.warn('[SkyMonitor] Flood outlook update failed'); }
+        try {
         // Daily outlook summary — sits beneath the forecast strip
         var summEl = document.getElementById('daily-summary');
         if (summEl) summEl.innerText = buildDailySummary(data);
@@ -16727,6 +17083,7 @@
             window.pirateHourlyData) {
             renderHourlyOutlook(window.pirateHourlyData, window.pirateTimezoneOffset || 0);
         }
+        } catch(e) { console.warn('[SkyMonitor] Forecast summary update failed'); }
     }
 
     function attachMobileSwipeToClose(modal, surface, closeModal) {
@@ -17225,9 +17582,6 @@
             +     '<b style="color:#7a8fa6;">QPF</b> = NWS Quantitative Precipitation Forecast (total ' + (_unitPrefs().precipitation === 'mm' ? 'millimeters' : 'inches') + ' for that period).<br>'
             +     'Active NWS flood alerts always take priority over outlooks.'
             +   '</div>'
-            + '</div>'
-            + '<div style="margin-top:13px;text-align:center;">'
-            +   '<a href="https://www.wpc.ncep.noaa.gov/qpf/ero.php" target="_blank" style="color:#4fc3f7;font-size:0.76em;font-weight:700;text-decoration:none;letter-spacing:0.5px;">View Full WPC ERO \u2197</a>'
             + '</div>';
 
         document.getElementById('flood-modal-inner').innerHTML = html;
@@ -18662,6 +19016,7 @@
         if (!bounds.isValid()) return false;
 
         customSkyDeepLinkHandled = true;
+        syncReportingMapDayNightState();
         highlightCustomSkyDeepLinkEntry(entry);
         localStorage.setItem('report_custom_sky_alerts', '1');
         const customAlertsToggle = document.getElementById('custom-sky-alerts-toggle-cb');
@@ -18979,6 +19334,113 @@
     }
     window.openReportImageModal = openReportImageModal;
 
+    // NWS alert text can begin with the product's routing codes, for
+    // example "WFUS54 KMRX 061724" and/or "TORMRX". They are never part of
+    // the public alert text, so drop them from the top.
+    function stripNwsProductCodeLines(rawText) {
+        const lines = String(rawText || '').replace(/\r/g, '').split('\n');
+        let removed = false;
+        while (lines.length) {
+            const line = lines[0].trim();
+            if (!line && lines.length > 1) { lines.shift(); continue; }
+            if (/^\d{3}$/.test(line) ||
+                /^[A-Z]{4}\d{2} [A-Z]{4} \d{6}(?: [A-Z]{3})?$/.test(line) ||
+                /^[A-Z]{3}[A-Z0-9]{2,3}$/.test(line)) {
+                lines.shift();
+                removed = true;
+                continue;
+            }
+            break;
+        }
+        return removed ? lines.join('\n').trim() : String(rawText || '');
+    }
+
+    const NWS_AREA_STATE_CODES = new Set(('AL AK AZ AR CA CO CT DE DC FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN ' +
+        'MS MO MT NE NV NH NJ NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY ' +
+        'PR VI GU AS MP').split(' '));
+
+    // Builds an "Area" line in the same style as the official NWS feed
+    // ("Bledsoe, TN; Rhea, TN") from the IEM county/zone list of an event.
+    function nwsAreaFromIemUgcs(ugcs) {
+        const list = (Array.isArray(ugcs) ? ugcs : []).filter(function(item) {
+            return item && String(item.name || '').trim();
+        });
+        if (!list.length) return '';
+        const active = list.filter(function(item) {
+            return !/^(?:CAN|EXP|UPG)$/i.test(String(item.status || '').trim());
+        });
+        const seen = {};
+        return (active.length ? active : list).map(function(item) {
+            const name = String(item.name).replace(/\s+/g, ' ').trim();
+            const state = String(item.ugc || '').trim().toUpperCase().slice(0, 2);
+            return NWS_AREA_STATE_CODES.has(state) ? name + ', ' + state : name;
+        }).filter(function(label) {
+            if (seen[label]) return false;
+            seen[label] = true;
+            return true;
+        }).join('; ');
+    }
+
+    // Statements list their counties/zones by name right under the zone
+    // code line ("INZ002-011-061300-" then "Porter-Jasper-"). Read that list
+    // so the "Area" row can be shown for them too.
+    function nwsAreaFromProductText(rawText, segmentIndex) {
+        const lines = String(rawText || '').replace(/\r/g, '').split('\n');
+        const blocks = [];
+        for (let i = 0; i < lines.length; i++) {
+            if (!/^[A-Z]{2}[CZ](?:\d{3}|ALL)[->]/.test(lines[i].trim())) continue;
+            let end = i;
+            let codes = '';
+            let closed = false;
+            while (end < lines.length && end < i + 40) {
+                const codeLine = lines[end].trim();
+                if (!/^[A-Z0-9>-]+$/.test(codeLine)) break;
+                codes += codeLine;
+                if (/\d{6}-$/.test(codeLine)) { closed = true; break; }
+                end++;
+            }
+            if (!closed) continue;
+            let nameText = '';
+            let next = end + 1;
+            while (next < lines.length) {
+                const nameLine = lines[next].trim();
+                if (!nameLine || !/-$/.test(nameLine) ||
+                    /^Including\b/i.test(nameLine) || /^\//.test(nameLine)) break;
+                nameText += nameLine;
+                next++;
+            }
+            blocks.push({ codes: codes, names: nameText });
+            i = end;
+        }
+        if (!blocks.length) return '';
+        const wanted = Number(segmentIndex);
+        const block = (isFinite(wanted) && blocks[wanted] && blocks[wanted].names)
+            ? blocks[wanted]
+            : blocks.find(function(item) { return item.names; });
+        if (!block) return '';
+        const states = {};
+        (block.codes.match(/[A-Z]{2}[CZ](?=\d{3}|ALL)/g) || []).forEach(function(code) {
+            states[code.slice(0, 2)] = true;
+        });
+        const stateList = Object.keys(states);
+        const onlyState = stateList.length === 1 && NWS_AREA_STATE_CODES.has(stateList[0])
+            ? stateList[0] : '';
+        const seen = {};
+        return block.names.split('-').map(function(name) {
+            return name.replace(/\s+/g, ' ').trim();
+        }).filter(Boolean).map(function(name) {
+            const suffix = name.match(/^(.*\S) ([A-Z]{2})$/);
+            if (suffix && NWS_AREA_STATE_CODES.has(suffix[2])) {
+                return suffix[1] + ', ' + suffix[2];
+            }
+            return onlyState ? name + ', ' + onlyState : name;
+        }).filter(function(label) {
+            if (seen[label]) return false;
+            seen[label] = true;
+            return true;
+        }).join('; ');
+    }
+
     function formatNwsIssuedBy(senderName, wfo) {
         var value = String(senderName || wfo || '').trim();
         if (!value) return 'NWS';
@@ -19057,6 +19519,7 @@
         const rows = [
             [timeInfo.label, timeInfo.value ? formatReportTime(timeInfo.value) : ''],
             [timeInfo.actorLabel, formatNwsIssuedBy(props.senderName || '', props.wfo || wfo)],
+            ['Area', String(props.areaDesc || '')],
             ['Valid through', expires ? formatReportingDateTimeNoSeconds(expires) : ''],
             ['Alert text', getSiteErrorText('ALERT-502-UPSTREAM', 'Alert text is temporarily unavailable. Please try again later.')]
         ];
@@ -19181,9 +19644,11 @@
              const rows = [
                  [timeInfo.label, formatReportTime(timeInfo.value)],
                   [timeInfo.actorLabel, formatNwsIssuedBy(alert.senderName, wfo)],
+                  ['Area', String(alert.areaDesc || '')],
                   ['Valid through', reportingAlertExpiryValue(alert)
                       ? formatReportingDateTimeNoSeconds(reportingAlertExpiryValue(alert)) : ''],
-                  ['Alert text', parsedAlertText.description || alert.description],
+                  ['Alert text', parsedAlertText.description ||
+                      stripNwsProductCodeLines(alert.description)],
                   ['Instructions', parsedAlertText.instructions || alert.instruction]
              ];
              return reportingPopupDetailRows(rows) ||
@@ -19307,6 +19772,7 @@
 
     function syncReportingMapLayers() {
         if (!reportingMap) return;
+        syncReportingMapDayNightState();
         [
             { layer: alertPolygonLayer, visible: alertsVisible },
             {
@@ -21636,8 +22102,8 @@
 
     // Storm-based alerts (Tornado / Severe Thunderstorm Warnings, polygon
     // Special Weather Statements, etc.) arrive twice: once from the dedicated
-    // polygon feeds (no "Area" row) and once from the All Official Alerts
-    // layer (with an "Area" row). Only the dedicated polygon version may show.
+    // polygon feeds and once from the All Official Alerts layer. Both now
+    // show "Issued by" and "Area". Only the dedicated polygon version may show.
     function _reportingNwsAlertIdentity(properties) {
         const props = properties || {};
         const office = String(props.wfo || '').trim().toUpperCase().replace(/^K(?=[A-Z]{3}$)/, '');
@@ -21845,13 +22311,17 @@
             : String(props.areaDesc || '');
         const description = country === 'CA'
             ? (props.alert_text_en || props.alert_text || props.description || '')
-            : (props.description || '');
+            : stripNwsProductCodeLines(props.description || '');
         const instructions = country === 'CA'
             ? (props.instruction_en || props.instruction || '')
             : (props.instruction || '');
+        const issuedBy = country === 'CA'
+            ? 'Environment Canada'
+            : formatNwsIssuedBy(props.senderName || '', allOfficialAlertWfoCode(props));
         return reportingPopupDetailRows([
             [timeInfo.label, timeInfo.value
                 ? formatReportingDateTimeNoSeconds(timeInfo.value) : ''],
+            [timeInfo.actorLabel, issuedBy],
             ['Area', country !== 'CA' && isPolygonMarineWeatherStatement(props, hasOwnPolygon)
                 ? '' : area],
             ['Starts at', futureStart
@@ -22683,6 +23153,58 @@
         return fallback || '';
     }
 
+    // Keep these exclusions aligned with the alert API Worker.
+    const CUSTOM_SKY_SCHEDULING_EXCLUSIONS = new Set([
+        'MD', 'MCD', 'SVR', 'TOR', 'SMW', 'SPS', 'SQW', 'FFW'
+    ]);
+    function customSkyAlertSupportsScheduling(props) {
+        const code = customSkyAlertValue(props, [
+            'alertClass', 'alert_class', 'alertClassCode', 'alert_class_code',
+            'class', 'severity', 'alertType', 'alert_type', 'event', 'type'
+        ], '').trim().toUpperCase();
+        return !CUSTOM_SKY_SCHEDULING_EXCLUSIONS.has(code);
+    }
+    function customSkyAlertStartValue(props) {
+        const issued = customSkyAlertValue(props, [
+            'issued', 'issuedAt', 'issued_at', 'created_at', 'sent'
+        ], '');
+        return customSkyAlertSupportsScheduling(props)
+            ? customSkyAlertValue(props, [
+                'onset', 'effective', 'effectiveAt', 'effective_at',
+                'starts_at', 'startsAt', 'startTime', 'start_time'
+            ], issued)
+            : issued;
+    }
+    // Only display a separate start time when it differs from issuance.
+    // Compare parsed instants so equivalent timezone formats stay equal.
+    function customSkyAlertDistinctStartValue(props) {
+        const startValue = customSkyAlertStartValue(props);
+        const start = parseReportDate(startValue);
+        const issued = parseReportDate(customSkyAlertValue(props, [
+            'issued', 'issuedAt', 'issued_at', 'issue', 'issueTime',
+            'issue_time', 'initTime', 'init_time', 'publication_datetime',
+            'publicationDatetime', 'sent', 'sentAt', 'sent_at',
+            'createdAt', 'created_at', 'created', 'time', 'timestamp',
+            'publishedAt', 'published_at'
+        ], ''));
+        return start && issued && start.getTime() !== issued.getTime()
+            ? startValue
+            : '';
+    }
+    function customSkyAlertHasStarted(props, referenceMs = Date.now()) {
+        const start = parseReportDate(customSkyAlertStartValue(props));
+        return !start || start.getTime() <= referenceMs;
+    }
+    function formatCustomSkyAlertTiming(props) {
+        if (!customSkyAlertHasStarted(props)) {
+            return 'Starts in ' + formatReportingMinutesUntil(customSkyAlertStartValue(props));
+        }
+        return formatReportingExpiry(customSkyAlertValue(props, [
+            'expires', 'expiresAt', 'expires_at', 'expiration',
+            'expirationTime', 'expiration_time', 'ends', 'endTime'
+        ], ''));
+    }
+
     function isCustomAlertCurrentlyActive(props) {
         const activeValue = customSkyAlertValue(
             props,
@@ -22728,7 +23250,7 @@
             const closedDate = parseReportDate(closedAt);
             if (closedDate && closedDate.getTime() <= timestampMs) return false;
         }
-        const onset = customSkyAlertValue(props, [
+        const onset = customSkyAlertStartValue(props) || customSkyAlertValue(props, [
             'onset', 'effective', 'effectiveAt', 'effective_at',
             'issued', 'issuedAt', 'issued_at', 'issue', 'issueTime',
             'issue_time', 'initTime', 'init_time', 'createdAt', 'created_at',
@@ -22784,7 +23306,7 @@
             'uuid', 'alertUuid', 'alert_uuid'
         ], '');
         const info = reportingAlertTimeInfo(props);
-        const issued = customSkyAlertValue(props, [
+        const issued = customSkyAlertStartValue(props) || customSkyAlertValue(props, [
             'onset', 'effective', 'effectiveAt', 'effective_at',
             'issued', 'issuedAt', 'issued_at', 'createdAt', 'created_at',
             'created', 'time', 'timestamp', 'sent', 'sentAt', 'sent_at'
@@ -23634,16 +24156,20 @@
                 if (!feature || !feature.geometry || !customSkyPointInGeometry(lat, lon, feature.geometry)) return;
                 var props = feature.properties || {};
                 var expires = customSkyAlertValue(props, ['expires', 'expiresAt', 'expires_at', 'expiration', 'expirationTime', 'endTime', 'ends'], '');
-                var onset = customSkyAlertValue(props, ['onset', 'effective', 'effectiveAt', 'effective_at', 'issued', 'issuedAt', 'issued_at', 'created_at'], '');
+                var onset = customSkyAlertStartValue(props);
                 var onsetMs = onset ? new Date(onset).getTime() : 0;
                 var expiresMs = expires ? new Date(expires).getTime() : 0;
-                if ((onsetMs && onsetMs > Date.now()) || (expiresMs && expiresMs <= Date.now())) return;
+                if (!isCustomAlertCurrentlyActive(props) || (expiresMs && expiresMs <= Date.now())) return;
+                // Upcoming alerts remain visible, but never activate a discussion early.
+                if (isCustomSkyMesoscaleDiscussion(props) && onsetMs > Date.now()) return;
                 if (isCustomSkyMesoscaleDiscussion(props)) activeMDs.push(feature);
                 else if (customSkyThreatInfo(feature)) activeFeatures.push(feature);
             });
             window.customSkyActiveFeatures = activeFeatures;
             window.customSkyActiveMDs = activeMDs;
-            window.customSkyThreatAlerts = activeFeatures.map(customSkyThreatInfo).filter(Boolean);
+            window.customSkyThreatAlerts = activeFeatures.filter(function(feature) {
+                return customSkyAlertHasStarted(feature.properties || {});
+            }).map(customSkyThreatInfo).filter(Boolean);
         } catch (e) {
             window.customSkyThreatAlerts = [];
             window.customSkyActiveFeatures = [];
@@ -23753,7 +24279,10 @@
         }
         if (!(window.activeAlertEvents || []).length) stack.innerHTML = '';
         var checklist = document.getElementById('safety-checklist');
-        var customChecklistChoice = features.map(function(feature) {
+        var startedFeatures = features.filter(function(feature) {
+            return customSkyAlertHasStarted(feature.properties || {});
+        });
+        var customChecklistChoice = startedFeatures.map(function(feature) {
             var threat = customSkyThreatInfo(feature);
             return { feature: feature, threat: threat, checklist: customSkyChecklistInfo(feature, threat) };
         }).filter(function(item) {
@@ -23776,7 +24305,7 @@
         // replace it when their severity is strictly higher than the strongest
         // NWS alert. Equal-level and higher-level NWS alerts always win.
         if (banner) {
-            var bannerChoice = features.map(function(feature) {
+            var bannerChoice = startedFeatures.map(function(feature) {
                 return { feature: feature, threat: customSkyThreatInfo(feature) };
             }).filter(function(item) { return !!item.threat; }).sort(function(a, b) {
                 return customSkyBannerScore(b.threat) - customSkyBannerScore(a.threat);
@@ -23848,8 +24377,11 @@
             ], '') || alertId || (feature.id != null ? String(feature.id) : '') || String(index);
             var customHazardId = 'custom-hazard-' +
                 String(stableAlertId).replace(/[^a-zA-Z0-9_-]/g, '_');
-             var customTiming = expires
-                 ? '<div style="display:inline-block;font-size:0.72em;color:' + customCardTextColor + ';background:rgba(0,0,0,0.22);border-radius:4px;padding:2px 7px;margin-top:4px;">Expires ' + escapeHtml(_fmtAlertTime(expires)) + '</div>'
+             var customStart = customSkyAlertStartValue(props);
+             var customUpcoming = !customSkyAlertHasStarted(props);
+             var customTiming = (customUpcoming || expires)
+                 ? '<div style="display:inline-block;font-size:0.72em;color:' + customCardTextColor + ';background:rgba(0,0,0,0.22);border-radius:4px;padding:2px 7px;margin-top:4px;">' +
+                     (customUpcoming ? 'In effect ' + escapeHtml(_fmtAlertTime(customStart)) : 'Expires ' + escapeHtml(_fmtAlertTime(expires))) + '</div>'
                 : '';
             var sourceLine = '<div style="font-size:0.72em;line-height:1.45;margin-top:3px;color:' + customCardTextColor + ';opacity:0.82;">SkyMonitor Custom Alert <a class="custom-alerts-help" href="/about-custom-alerts" aria-label="Learn about SkyMonitor custom alerts" title="Learn about SkyMonitor custom alerts" onclick="event.stopPropagation();">?</a></div>';
              var fullDetails = '<div id="full-' + customHazardId + '" class="alert-full-text">' +
@@ -23857,6 +24389,7 @@
                  escapeHtml(timeInfo.value ? formatCustomSkyAlertTime(timeInfo.value) : '') + '</div>' +
                  '<div style="margin-top:4px;"><b>' + escapeHtml(timeInfo.actorLabel) + ':</b> ' +
                  escapeHtml(issuer) + '</div>' +
+                 (customSkyAlertDistinctStartValue(props) ? '<div style="margin-top:4px;"><b>Starts:</b> ' + escapeHtml(formatCustomSkyAlertTime(customStart)) + '</div>' : '') +
                  summaryHtml + actionHtml + '</div>';
             var card = document.createElement('div');
             card.className = 'alert-card custom-skymonitor-hazard';
@@ -24114,12 +24647,11 @@
                   const issuedAge = isArchived && issuedDate && issuedDate.getTime() <= Date.now()
                     ? formatExpiredAgo(Math.max(0, (Date.now() - issuedDate.getTime()) / 1000))
                     : '';
-                  const expiryMeta = expires
-                      ? formatReportingExpiry(expires)
-                     : '';
+                  const expiryMeta = formatCustomSkyAlertTiming(props);
                  const customDetail = reportingPopupDetailRows([
                      [timeInfo.label, timeInfo.value ? formatReportingDateTimeNoSeconds(timeInfo.value) : ''],
                      [timeInfo.actorLabel, issuer],
+                     ['Starts', customSkyAlertDistinctStartValue(props) ? formatReportingDateTimeNoSeconds(customSkyAlertDistinctStartValue(props)) : ''],
                      ['Valid through', expires ? formatReportingDateTimeNoSeconds(expires) : '']
                  ]) + (isMd ? mdContent : summaryLine + actionLine);
                   const alertId = customSkyAlertValue(props, [
@@ -24187,13 +24719,36 @@
         customSkyDeepLinkEntry = null;
     }
 
+    // Refresh feedback: turn the refresh arrow once when the map begins
+    // reloading. The class is dropped and re-applied around a forced reflow
+    // so a later refresh spins the arrow again instead of being swallowed by
+    // an animation the browser still considers running.
+    function spinSkyMonitorRefreshIcon(iconId) {
+        const icon = document.getElementById(iconId);
+        if (!icon) return;
+        icon.classList.remove('skymonitor-refresh-spin');
+        void icon.offsetWidth;
+        icon.classList.add('skymonitor-refresh-spin');
+    }
+
     function refreshReportingMap() {
+        spinSkyMonitorRefreshIcon('reporting-map-refresh-icon');
+        // Archived overlays must be wiped before live data loads. A plain
+        // live refresh keeps the current overlays on screen instead; every
+        // loader swaps its own layer the moment its new data is ready, so
+        // nothing blinks off and back on.
+        const leavingHistoricalMode = !!(historicalRadarState.active || historicalRadarPending);
         deactivateHistoricalRadarMode();
         // Do not let the deep-link archive fallback resurrect an old polygon.
         reportingMapManualRefresh = true;
         customSkyDeepLinkHandled = true;
         window._pendingCustomSkyMDKey = '';
-        clearReportingMapDataLayers();
+        if (leavingHistoricalMode) {
+            clearReportingMapDataLayers();
+        } else {
+            spcWpcMdsLoadGeneration++;
+            customSkyDeepLinkEntry = null;
+        }
         try {
             const refreshedUrl = new URL(window.location.href);
             if (refreshedUrl.searchParams.has('alert')) {
@@ -24723,15 +25278,109 @@
              });
          }
 
+    function _isIOSWebKit() {
+        if (typeof window !== 'undefined' && typeof window.SKYMONITOR_IOS_WEBKIT === 'boolean') {
+            return window.SKYMONITOR_IOS_WEBKIT;
+        }
+        if (typeof navigator === 'undefined') return false;
+        return /iPhone|iPod|iPad/i.test(navigator.userAgent || '') ||
+            (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+    }
+
+    function _flushIOSRadarLayerPaint(layer) {
+        if (!_isIOSWebKit() || !layer) return;
+        const container = layer.getContainer && layer.getContainer();
+        if (!container) return;
+        if (layer._tiles) {
+            Object.keys(layer._tiles).forEach(function(key) {
+                const tile = layer._tiles[key];
+                const el = tile && tile.el;
+                if (el && el.complete && el.naturalWidth > 0) {
+                    el.style.visibility = 'inherit';
+                    el.style.opacity = '1';
+                }
+            });
+        }
+        // Trigger a zero-shift compositor commit on WebKit so newly revealed
+        // radar tiles rasterize immediately instead of waiting for a map drag.
+        container.style.transform = 'translate3d(0, 0, 0)';
+        void container.offsetHeight;
+        const clearTransform = function() {
+            if (container && container.style) {
+                container.style.transform = '';
+            }
+        };
+        if (typeof window.requestAnimationFrame === 'function') {
+            window.requestAnimationFrame(clearTransform);
+        } else {
+            clearTransform();
+        }
+    }
+
+    function _setRadarLayerVisible(layer, visible, opacity, keepVisibilityForCrossfade) {
+        if (!layer) return;
+        const targetOpacity = visible ? (opacity != null ? opacity : 0.65) : 0;
+        if (layer.setOpacity) layer.setOpacity(targetOpacity);
+        const container = layer.getContainer && layer.getContainer();
+        if (!container) return;
+        if (visible) {
+            container.style.visibility = 'visible';
+            _flushIOSRadarLayerPaint(layer);
+        } else if (!keepVisibilityForCrossfade || _isIOSWebKit()) {
+            container.style.visibility = 'hidden';
+        }
+    }
+
+    function _stageHiddenRadarLayerOnAdd(layer) {
+        if (!layer || !layer.on) return;
+        layer.on('add', function() {
+            const container = layer.getContainer && layer.getContainer();
+            if (container && layer !== reportingRadarLayer && Number(layer.options && layer.options.opacity) === 0) {
+                container.style.visibility = 'hidden';
+            }
+        });
+    }
+
+    function _decodeRadarLayerTiles(layer, callback, maxWaitMs) {
+        if (!_isIOSWebKit() || !layer || !layer._tiles) {
+            callback();
+            return;
+        }
+        const decodePromises = [];
+        Object.keys(layer._tiles).forEach(function(key) {
+            const tile = layer._tiles[key];
+            const el = tile && tile.el;
+            if (el && el.complete && el.naturalWidth > 0 && typeof el.decode === 'function') {
+                decodePromises.push(el.decode().catch(function() {}));
+            }
+        });
+        if (!decodePromises.length) {
+            callback();
+            return;
+        }
+        let settled = false;
+        const done = function() {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            callback();
+        };
+        const timer = setTimeout(done, maxWaitMs || 150);
+        Promise.all(decodePromises).then(done, done);
+    }
+
     function _historicalRadarTileLayer(url, opacity, isPrefetch) {
-        return window.L.tileLayer(url, {
+        const isIOS = _isIOSWebKit();
+        const layer = window.L.tileLayer(url, {
+            pane: 'reporting-radar',
             opacity: opacity,
             attribution: 'Radar: <a href="https://mesonet.agron.iastate.edu/" target="_blank" rel="noopener noreferrer">IEM</a>',
             maxZoom: 18,
             noWrap: true,
             // Keep several tile rows/columns outside the viewport so modest
-            // pans do not immediately trigger a new radar download.
-            keepBuffer: isPrefetch ? HISTORICAL_RADAR_TILE_KEEP_BUFFER : HISTORICAL_RADAR_TILE_KEEP_BUFFER + 1,
+            // pans do not immediately trigger a new radar download. On iOS/iPadOS
+            // keep the buffer lean so stacked warm layers stay within GPU tile limits.
+            keepBuffer: isIOS ? 1 : (isPrefetch ? HISTORICAL_RADAR_TILE_KEEP_BUFFER : HISTORICAL_RADAR_TILE_KEEP_BUFFER + 1),
             // Hidden warm layers should wait until a map move settles. The
             // active layer may load edge tiles during a pan for a smoother
             // transition into the new viewport.
@@ -24739,6 +25388,8 @@
             updateWhenZooming: false,
             reuseTiles: true
         });
+        if (!opacity) _stageHiddenRadarLayerOnAdd(layer);
+        return layer;
     }
 
     function _invalidateHistoricalRadarViewport() {
@@ -24901,7 +25552,7 @@
             historicalRadarState.active &&
             radarVisible;
         if (keepCommittedLayerVisible && entry.layer.setOpacity) {
-            entry.layer.setOpacity(0.65);
+            _setRadarLayerVisible(entry.layer, true, 0.65);
         } else if (entry.layer && reportingMap && reportingMap.hasLayer(entry.layer)) {
             reportingMap.removeLayer(entry.layer);
         }
@@ -24922,7 +25573,7 @@
         }
         if (pending && pending.layer && pending.layer !== reportingRadarLayer &&
             reportingMap && reportingMap.hasLayer(pending.layer)) {
-            if (pending.layer.setOpacity) pending.layer.setOpacity(0);
+            _setRadarLayerVisible(pending.layer, false, 0);
             if (!_isHistoricalRadarCachedLayer(pending.layer)) {
                 reportingMap.removeLayer(pending.layer);
             }
@@ -25014,15 +25665,25 @@
                  reportingRadarLayer = nextLayer;
                  reportingRadarLayerMode = 'historical';
                  reportingRadarSite = null;
-                 if (nextLayer.setOpacity) nextLayer.setOpacity(0.65);
-                 if (oldLayer && oldLayer !== nextLayer && reportingMap.hasLayer(oldLayer)) {
-                      if (oldLayer.setOpacity) oldLayer.setOpacity(0);
-                      if (!_isHistoricalRadarCachedLayer(oldLayer)) {
-                          reportingMap.removeLayer(oldLayer);
-                      }
-                 }
-                 if (!radarVisible && reportingMap.hasLayer(nextLayer)) {
-                     reportingMap.removeLayer(nextLayer);
+                 const revealHistoricalLayer = function() {
+                     if (reportingRadarLayer !== nextLayer) return;
+                     if (radarVisible) {
+                         _setRadarLayerVisible(nextLayer, true, 0.65);
+                     }
+                     if (oldLayer && oldLayer !== nextLayer && reportingMap.hasLayer(oldLayer)) {
+                          _setRadarLayerVisible(oldLayer, false, 0);
+                          if (!_isHistoricalRadarCachedLayer(oldLayer)) {
+                              reportingMap.removeLayer(oldLayer);
+                          }
+                     }
+                     if (!radarVisible && reportingMap.hasLayer(nextLayer)) {
+                         reportingMap.removeLayer(nextLayer);
+                     }
+                 };
+                 if (radarVisible && _isIOSWebKit()) {
+                     _decodeRadarLayerTiles(nextLayer, revealHistoricalLayer, 150);
+                 } else {
+                     revealHistoricalLayer();
                  }
                  _markHistoricalRadarLoadingPart('radar', loadToken);
                  _updateReportingMapAttribution();
@@ -25034,7 +25695,7 @@
               if (!preserveOldFrame && oldLayer && oldLayer !== nextLayer &&
                   radarVisible && reportingMap.hasLayer(oldLayer) &&
                   oldLayer.setOpacity) {
-                  oldLayer.setOpacity(0);
+                  _setRadarLayerVisible(oldLayer, false, 0);
               }
              nextLayer.on('tileload', function() {
                    nextLayerHasTile = usablePrefetchedEntry
@@ -25143,13 +25804,19 @@
              // prevents the map from flashing its basemap between frames.
              _cancelLiveRadarLayerTransition();
              const requestId = ++liveRadarLayerRequestId;
+             const isIOS = _isIOSWebKit();
              const nextLayer = L_ref.tileLayer(url, {
+                 pane: 'reporting-radar',
                  opacity: 0,
                  attribution: 'Radar: <a href="https://librewxr.net/" target="_blank" rel="noopener noreferrer">LibreWXR</a>',
                  maxZoom: 18,
                  noWrap: true,
+                 keepBuffer: isIOS ? 1 : 2,
+                 updateWhenIdle: false,
+                 updateWhenZooming: false,
                  className: 'radar-frame-tile-layer'
              });
+             _stageHiddenRadarLayerOnAdd(nextLayer);
              let nextLayerHasTile = false;
              let committed = false;
              const finish = function() {
@@ -25166,19 +25833,34 @@
                  reportingRadarLayer = nextLayer;
                  reportingRadarLayerMode = 'live';
                  reportingRadarSite = null;
-                 if (nextLayer.setOpacity) nextLayer.setOpacity(0.65);
-                 if (previousLayer && previousLayer !== nextLayer &&
-                     reportingMap.hasLayer(previousLayer)) {
-                     if (previousLayer.setOpacity) previousLayer.setOpacity(0);
-                     setTimeout(function() {
-                         if (reportingMap && previousLayer !== reportingRadarLayer &&
-                             reportingMap.hasLayer(previousLayer)) {
+                 const revealLiveLayer = function() {
+                     if (reportingRadarLayer !== nextLayer) return;
+                     if (radarVisible) {
+                         _setRadarLayerVisible(nextLayer, true, 0.65);
+                     }
+                     if (previousLayer && previousLayer !== nextLayer &&
+                         reportingMap.hasLayer(previousLayer)) {
+                         if (isIOS) {
+                             _setRadarLayerVisible(previousLayer, false, 0);
                              reportingMap.removeLayer(previousLayer);
+                         } else {
+                             _setRadarLayerVisible(previousLayer, false, 0, true);
+                             setTimeout(function() {
+                                 if (reportingMap && previousLayer !== reportingRadarLayer &&
+                                     reportingMap.hasLayer(previousLayer)) {
+                                     reportingMap.removeLayer(previousLayer);
+                                 }
+                             }, LIVE_RADAR_CROSSFADE_MS);
                          }
-                     }, LIVE_RADAR_CROSSFADE_MS);
-                 }
-                 if (!radarVisible && reportingMap.hasLayer(nextLayer)) {
-                     reportingMap.removeLayer(nextLayer);
+                     }
+                     if (!radarVisible && reportingMap.hasLayer(nextLayer)) {
+                         reportingMap.removeLayer(nextLayer);
+                     }
+                 };
+                 if (radarVisible && isIOS) {
+                     _decodeRadarLayerTiles(nextLayer, revealLiveLayer, 150);
+                 } else {
+                     revealLiveLayer();
                  }
                  _updateReportingMapAttribution();
                  _renderLiveRadarControls();
@@ -25199,7 +25881,7 @@
                  }
                   if (currentRetryAttempt < 1 && radarVisible) {
                       _setHistoricalRadarStatus(
-                          'Radar tile failed. Retrying…',
+                          'Radar loading error. Retrying…',
                           '#ffb74d'
                       );
                       setTimeout(function() {
@@ -25250,12 +25932,16 @@
          }
 
          const nextLayer = L_ref.tileLayer(url, {
+             pane: 'reporting-radar',
              opacity: 0.65,
              attribution: mode === 'single'
                  ? 'Radar: <a href="https://mesonet.agron.iastate.edu/" target="_blank" rel="noopener noreferrer">IEM</a>'
                  : 'Radar: <a href="https://librewxr.net/" target="_blank" rel="noopener noreferrer">LibreWXR</a>',
              maxZoom: 18,
-             noWrap: true
+             noWrap: true,
+             keepBuffer: _isIOSWebKit() ? 1 : 2,
+             updateWhenIdle: false,
+             updateWhenZooming: false
          });
          reportingRadarLayer = nextLayer;
          reportingRadarLayerMode = mode;
@@ -25275,6 +25961,7 @@
                 _setLiveRadarFrame(liveRadarState.index);
             } else if (radarVisible && !reportingMap.hasLayer(reportingRadarLayer)) {
                 reportingRadarLayer.addTo(reportingMap);
+                _setRadarLayerVisible(reportingRadarLayer, true, 0.65);
             }
             _renderLiveRadarControls();
             return;
@@ -25361,9 +26048,13 @@
         entry.layer.on('load', entry._loadHandler);
     }
 
+    function _historicalRadarWarmFrameCount() {
+        return _isIOSWebKit() ? Math.min(2, HISTORICAL_RADAR_WARM_FRAME_COUNT) : HISTORICAL_RADAR_WARM_FRAME_COUNT;
+    }
+
     function _historicalRadarWarmTargetCount() {
         const frames = historicalRadarState.frames || [];
-        return Math.min(frames.length, HISTORICAL_RADAR_WARM_FRAME_COUNT + 1);
+        return Math.min(frames.length, _historicalRadarWarmFrameCount() + 1);
     }
 
     function _historicalRadarWarmKeys(index) {
@@ -25372,9 +26063,10 @@
         if (!total) return new Set();
         const currentIndex = Math.max(0, Math.min(Number(index) || 0, total - 1));
         const keys = new Set();
+        const forwardCount = _historicalRadarWarmFrameCount();
         // Keep one previous frame for manual back-clicks and a forward window
         // for playback. The modulo makes playback wrap without a cold restart.
-        for (let offset = -1; offset <= HISTORICAL_RADAR_WARM_FRAME_COUNT; offset++) {
+        for (let offset = -1; offset <= forwardCount; offset++) {
             const frameIndex = (currentIndex + offset + total) % total;
             keys.add(String(frames[frameIndex]));
         }
@@ -25420,7 +26112,7 @@
                 }
                 if (existing && existing.layer && existing.layer !== reportingRadarLayer &&
                     existing.layer.setOpacity) {
-                    existing.layer.setOpacity(0);
+                    _setRadarLayerVisible(existing.layer, false, 0);
                 }
                 return;
             }
@@ -25455,7 +26147,7 @@
             // usable tile. In particular, changing the slider used to hide
             // the old active layer here, before _replaceReportingRadarLayer
             // had proved that the new frame could draw.
-            entry.layer.setOpacity(entry.layer === reportingRadarLayer ? 0.65 : 0);
+            _setRadarLayerVisible(entry.layer, entry.layer === reportingRadarLayer, 0.65);
         });
         _markHistoricalRadarPrefetchIfReady(historicalRadarLoadToken);
         _checkHistoricalRadarViewportWarmup();
@@ -25474,10 +26166,10 @@
         // a separate layer when it needs genuinely fresh viewport tiles.
         if (entry.layer && entry.layer !== reportingRadarLayer &&
             entry.layer.setOpacity) {
-            entry.layer.setOpacity(0);
+            _setRadarLayerVisible(entry.layer, false, 0);
         } else if (entry.layer && entry.layer === reportingRadarLayer &&
             radarVisible && entry.layer.setOpacity) {
-            entry.layer.setOpacity(0.65);
+            _setRadarLayerVisible(entry.layer, true, 0.65);
         }
         return entry;
     }
@@ -26000,7 +26692,7 @@
     function _historicalRadarTimeWindow(feature) {
         const props = feature && feature.properties ? feature.properties : {};
         const info = reportingAlertTimeInfo(props);
-        const issuedValue = customSkyAlertValue(props, [
+        const issuedValue = customSkyAlertStartValue(props) || customSkyAlertValue(props, [
             'onset', 'effective', 'effectiveAt', 'effective_at',
             'issued', 'issuedAt', 'issued_at', 'created_at', 'sent'
         ], '') || (info && info.value) || '';
@@ -26329,8 +27021,12 @@
         localStorage.setItem('report_radar_on', radarVisible ? '1' : '0');
         if (!radarVisible) _cancelLiveRadarLayerTransition();
         if (reportingRadarLayer && reportingMap) {
-            if (radarVisible) { reportingRadarLayer.addTo(reportingMap); }
-            else { reportingMap.removeLayer(reportingRadarLayer); }
+            if (radarVisible) {
+                reportingRadarLayer.addTo(reportingMap);
+                _setRadarLayerVisible(reportingRadarLayer, true, 0.65);
+            } else {
+                reportingMap.removeLayer(reportingRadarLayer);
+            }
         }
         updateSingleSiteRadarControl();
         syncReportingRadarActionVisibility();
@@ -26342,15 +27038,6 @@
         // The map viewport is intentionally session-only. A fresh reporting
         // map must start at the current adjusted report pin, never at a
         // previously saved (possibly exact) location.
-    }
-
-    function isUsHurricaneSeasonNow() {
-        const now = new Date();
-        const month = now.getMonth();
-        const day = now.getDate();
-        return (month === 4 && day >= 15) ||
-            (month >= 5 && month <= 9) ||
-            (month === 10 && day <= 30);
     }
 
     function fitReportingMapTitle() {
@@ -26401,14 +27088,11 @@
     }
 
     function syncTropicalTrackerButtonVisibility() {
-        const inSeason = isUsHurricaneSeasonNow();
         const root = document.documentElement;
         const isFullscreen = root.classList.contains('radar-route');
         const button = document.getElementById('open-tropical-tracker-btn');
-        root.classList.toggle('us-hurricane-season', inSeason);
-        window.SKYMONITOR_US_HURRICANE_SEASON = inSeason;
         if (button) {
-            const visible = isFullscreen && inSeason;
+            const visible = isFullscreen;
             button.setAttribute('aria-hidden', visible ? 'false' : 'true');
             button.tabIndex = visible ? 0 : -1;
         }
@@ -26470,6 +27154,7 @@
             renderReportCategories();
             if (!window._radarRefreshTimer) {
                 window._radarRefreshTimer = setInterval(function() {
+                    spinSkyMonitorRefreshIcon('reporting-map-refresh-icon');
                     loadReportingMapData();
                     if (!historicalRadarState.active &&
                         reportingRadarLayerMode !== 'single') {
@@ -26645,11 +27330,30 @@
         });
     }
 
+    function syncReportingMapDayNightState() {
+        const now = Date.now();
+        const sunWindow = _reportingMapSunWindow(now);
+        if (sunWindow) {
+            isNightAtStation = !(now > sunWindow.sunrise && now < sunWindow.sunset);
+        } else if (window._polarState === 'day' || window._polarState === 'night') {
+            isNightAtStation = window._polarState === 'night';
+        } else {
+            _restoreReportingMapDayNightState();
+        }
+        _syncReportingMapBasemap(!isNightAtStation);
+        _scheduleReportingMapDayNightUpdate();
+    }
+
     function _syncReportingMapBasemap(isDay) {
+        // Theme updates can arrive before Leaflet exists. Retain their state
+        // so a later map/card navigation does not initialize as daytime.
+        isNightAtStation = !isDay;
         if (!reportingMap || !reportingMapDayBaseLayer ||
             !reportingMapNightBaseLayer || !reportingMapLabelsLayer) return;
 
         const desiredBaseLayer = isDay ? reportingMapDayBaseLayer : reportingMapNightBaseLayer;
+        const _rmEl = document.getElementById('reporting-map');
+        if (_rmEl) _rmEl.classList.toggle('reporting-map-night', !isDay);
         const alternateBaseLayer = isDay ? reportingMapNightBaseLayer : reportingMapDayBaseLayer;
         if (reportingMap.hasLayer(alternateBaseLayer)) reportingMap.removeLayer(alternateBaseLayer);
         if (!reportingMap.hasLayer(desiredBaseLayer)) desiredBaseLayer.addTo(reportingMap);
@@ -26664,6 +27368,553 @@
         } else if (reportingMap.hasLayer(reportingMapLabelsLayer)) {
             reportingMap.removeLayer(reportingMapLabelsLayer);
         }
+    }
+
+    // Location search mirrors the Alert Editor and changes only the map view, not the report pin or weather location.
+    function installSkyMonitorLocationSearch(reportingMap) {
+        const L = window.L;
+        if (!L || !reportingMap) return;
+        const BDC_REVERSE_GEOCODE_URL = 'https://api-bdc.io/data/reverse-geocode-client';
+        const NOMINATIM_SEARCH_URL = 'https://nominatim.openstreetmap.org/search';
+        const OPEN_METEO_SEARCH_URL = 'https://geocoding-api.open-meteo.com/v1/search';
+        const LOCATION_SEARCH_MAX_RESULTS = 5;
+
+        function parseCoordinateSearchQuery(rawQuery) {
+            const match = String(rawQuery || '').trim().match(
+                /^(-?\d+(?:\.\d+)?)\s*(?:,\s*|\s+)(-?\d+(?:\.\d+)?)$/
+            );
+            if (!match) return null;
+            const lat = Number(match[1]);
+            const lon = Number(match[2]);
+            if (
+                !Number.isFinite(lat) || !Number.isFinite(lon) ||
+                lat < -90 || lat > 90 || lon < -180 || lon > 180
+            ) {
+                return null;
+            }
+            return { lat, lon };
+        }
+
+        function formatBdcLocationResult(lat, lon, data) {
+            const coordLabel = `${lat.toFixed(4)}, ${lon.toFixed(4)}`;
+            const primary = [
+                data && data.city,
+                data && data.locality,
+                data && data.principalSubdivision,
+                data && data.countryName
+            ].map((value) => String(value || '').trim()).find(Boolean) || coordLabel;
+
+            const secondaryParts = [];
+            [
+                data && data.locality,
+                data && data.principalSubdivision,
+                data && data.countryName
+            ].forEach((value) => {
+                const text = String(value || '').trim();
+                if (
+                    text &&
+                    text.toLowerCase() !== primary.toLowerCase() &&
+                    !secondaryParts.some((part) => part.toLowerCase() === text.toLowerCase())
+                ) {
+                    secondaryParts.push(text);
+                }
+            });
+            secondaryParts.push(coordLabel);
+
+            return {
+                primary,
+                secondary: secondaryParts.join(', '),
+                lat,
+                lon,
+                addresstype: 'coordinates',
+                boundingbox: null
+            };
+        }
+
+        function formatNominatimResult(item) {
+            const lat = Number(item && item.lat);
+            const lon = Number(item && item.lon);
+            if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
+
+            const displayParts = String(item.display_name || '')
+                .split(',')
+                .map((part) => part.trim())
+                .filter(Boolean);
+            const address = item && typeof item.address === 'object' && item.address
+                ? item.address
+                : {};
+            const primary = String(item.name || '').trim() || displayParts[0] || `${lat.toFixed(4)}, ${lon.toFixed(4)}`;
+
+            const secondaryParts = [];
+            const candidates = [
+                address.city || address.town || address.village || address.municipality || address.hamlet,
+                address.county,
+                address.state || address.region || address.province,
+                address.postcode,
+                address.country
+            ];
+            candidates.forEach((value) => {
+                const text = String(value || '').trim();
+                if (
+                    text &&
+                    text.toLowerCase() !== primary.toLowerCase() &&
+                    !secondaryParts.some((part) => part.toLowerCase() === text.toLowerCase())
+                ) {
+                    secondaryParts.push(text);
+                }
+            });
+            if (!secondaryParts.length && displayParts.length > 1) {
+                secondaryParts.push(...displayParts.slice(1, 4));
+            }
+
+            let boundingbox = null;
+            if (Array.isArray(item.boundingbox) && item.boundingbox.length === 4) {
+                const parsedBox = item.boundingbox.map(Number);
+                if (parsedBox.every(Number.isFinite)) {
+                    boundingbox = parsedBox;
+                }
+            }
+
+            return {
+                primary,
+                secondary: secondaryParts.join(', '),
+                lat,
+                lon,
+                addresstype: String(item.addresstype || item.type || '').toLowerCase(),
+                boundingbox
+            };
+        }
+
+        function formatOpenMeteoResult(item) {
+            const lat = Number(item && item.latitude);
+            const lon = Number(item && item.longitude);
+            if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
+            const primary = String(item.name || '').trim() || `${lat.toFixed(4)}, ${lon.toFixed(4)}`;
+            const secondaryParts = [];
+            [item.admin2, item.admin1, item.country].forEach((value) => {
+                const text = String(value || '').trim();
+                if (
+                    text &&
+                    text.toLowerCase() !== primary.toLowerCase() &&
+                    !secondaryParts.some((part) => part.toLowerCase() === text.toLowerCase())
+                ) {
+                    secondaryParts.push(text);
+                }
+            });
+            const featureCode = String(item.feature_code || '').toUpperCase();
+            let addresstype = 'city';
+            if (featureCode.startsWith('PCLI')) addresstype = 'country';
+            else if (featureCode === 'ADM1') addresstype = 'state';
+            else if (featureCode === 'ADM2') addresstype = 'county';
+
+            return {
+                primary,
+                secondary: secondaryParts.join(', '),
+                lat,
+                lon,
+                addresstype,
+                boundingbox: null
+            };
+        }
+
+        function deduplicateLocationResults(results) {
+            const unique = [];
+            results.forEach((item) => {
+                if (!item) return;
+                const key = `${item.primary.toLowerCase()}|${item.secondary.toLowerCase()}|${item.lat.toFixed(2)},${item.lon.toFixed(2)}`;
+                if (!unique.some((existing) => existing._key === key)) {
+                    unique.push({ ...item, _key: key });
+                }
+            });
+            return unique.slice(0, LOCATION_SEARCH_MAX_RESULTS).map(({ _key, ...item }) => item);
+        }
+
+        function getLocationSearchTargetZoom(result) {
+            const type = String(result && result.addresstype || '').toLowerCase();
+            let minZoom = 10;
+            let maxZoom = 12;
+            let fallbackZoom = 11;
+
+            if (type === 'country') {
+                minZoom = 4;
+                maxZoom = 6;
+                fallbackZoom = 5;
+            } else if (['state', 'province', 'region', 'territory'].includes(type)) {
+                minZoom = 6;
+                maxZoom = 8;
+                fallbackZoom = 7;
+            } else if (['county', 'district', 'state_district'].includes(type)) {
+                minZoom = 9;
+                maxZoom = 11;
+                fallbackZoom = 10;
+            } else if (['coordinates', 'road', 'house', 'building', 'amenity', 'aerodrome', 'neighbourhood', 'quarter'].includes(type)) {
+                minZoom = 11;
+                maxZoom = 13;
+                fallbackZoom = 12;
+            }
+
+            if (Array.isArray(result && result.boundingbox) && result.boundingbox.length === 4) {
+                const [south, north, west, east] = result.boundingbox;
+                const bounds = L.latLngBounds([south, west], [north, east]);
+                if (bounds.isValid()) {
+                    const fitZoom = reportingMap.getBoundsZoom(bounds, false, L.point(48, 48));
+                    if (Number.isFinite(fitZoom)) {
+                        return Math.max(minZoom, Math.min(maxZoom, fitZoom));
+                    }
+                }
+            }
+            return fallbackZoom;
+        }
+
+        function panAndZoomToSearchLocation(result) {
+            if (!result || !Number.isFinite(result.lat) || !Number.isFinite(result.lon)) return;
+            const targetZoom = getLocationSearchTargetZoom(result);
+            reportingMap.flyTo([result.lat, result.lon], targetZoom, {
+                duration: 0.85
+            });
+        }
+
+        const locationSearchCache = new Map();
+
+        async function searchMapLocations(rawQuery, signal) {
+            const query = String(rawQuery || '').trim();
+            if (!query) return [];
+
+            const cacheKey = query.toLowerCase();
+            if (locationSearchCache.has(cacheKey)) {
+                return locationSearchCache.get(cacheKey);
+            }
+
+            const coords = parseCoordinateSearchQuery(query);
+            if (coords) {
+                const bdcUrl = new URL(BDC_REVERSE_GEOCODE_URL);
+                bdcUrl.searchParams.set('latitude', String(coords.lat));
+                bdcUrl.searchParams.set('longitude', String(coords.lon));
+                bdcUrl.searchParams.set('localityLanguage', 'en');
+                let bdcData = null;
+                try {
+                    const response = await fetch(bdcUrl.toString(), {
+                        signal,
+                        headers: { Accept: 'application/json' }
+                    });
+                    if (response.ok) {
+                        bdcData = await response.json();
+                    }
+                } catch (error) {
+                    if (error && error.name === 'AbortError') throw error;
+                }
+                const results = [formatBdcLocationResult(coords.lat, coords.lon, bdcData)];
+                locationSearchCache.set(cacheKey, results);
+                return results;
+            }
+
+            let results = [];
+            try {
+                const nominatimUrl = new URL(NOMINATIM_SEARCH_URL);
+                nominatimUrl.searchParams.set('q', query);
+                nominatimUrl.searchParams.set('format', 'jsonv2');
+                nominatimUrl.searchParams.set('limit', String(LOCATION_SEARCH_MAX_RESULTS));
+                nominatimUrl.searchParams.set('addressdetails', '1');
+                nominatimUrl.searchParams.set('accept-language', 'en');
+
+                const response = await fetch(nominatimUrl.toString(), {
+                    signal,
+                    headers: { Accept: 'application/json' }
+                });
+                if (response.ok) {
+                    const payload = await response.json();
+                    if (Array.isArray(payload)) {
+                        results = deduplicateLocationResults(payload.map(formatNominatimResult));
+                    }
+                }
+            } catch (error) {
+                if (error && error.name === 'AbortError') throw error;
+            }
+
+            if (!results.length) {
+                const openMeteoUrl = new URL(OPEN_METEO_SEARCH_URL);
+                openMeteoUrl.searchParams.set('name', query);
+                openMeteoUrl.searchParams.set('count', String(LOCATION_SEARCH_MAX_RESULTS));
+                openMeteoUrl.searchParams.set('language', 'en');
+                openMeteoUrl.searchParams.set('format', 'json');
+
+                const response = await fetch(openMeteoUrl.toString(), {
+                    signal,
+                    headers: { Accept: 'application/json' }
+                });
+                if (!response.ok) {
+                    throw new Error(`Location search returned HTTP ${response.status}`);
+                }
+                const payload = await response.json();
+                if (payload && Array.isArray(payload.results)) {
+                    results = deduplicateLocationResults(payload.results.map(formatOpenMeteoResult));
+                }
+            }
+
+            locationSearchCache.set(cacheKey, results);
+            return results;
+        }
+
+        const MapLocationSearchControl = L.Control.extend({
+            options: {
+                position: 'topleft'
+            },
+            onAdd() {
+                const container = L.DomUtil.create('div', 'leaflet-control map-location-search');
+                container.setAttribute('role', 'search');
+                container.setAttribute('aria-label', 'Search map location');
+
+                container.innerHTML = `
+                    <form class="map-location-search-bar" novalidate>
+                        <button type="submit" class="map-location-search-submit" aria-label="Search location" title="Search location">
+                            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                <circle cx="11" cy="11" r="7"></circle>
+                                <line x1="20" y1="20" x2="16.65" y2="16.65"></line>
+                            </svg>
+                        </button>
+                        <input type="text" class="map-location-search-input" placeholder="Search location..." aria-label="Search location" aria-autocomplete="list" aria-expanded="false" aria-controls="map-location-search-list" autocomplete="off" spellcheck="false">
+                        <button type="button" class="map-location-search-clear" aria-label="Clear location search" title="Clear" hidden>&times;</button>
+                    </form>
+                    <div class="map-location-search-results" hidden>
+                        <div class="map-location-search-status" role="status" aria-live="polite" hidden></div>
+                        <ul id="map-location-search-list" class="map-location-search-list" role="listbox" aria-label="Matching locations"></ul>
+                    </div>
+                `;
+
+                L.DomEvent.disableClickPropagation(container);
+                L.DomEvent.disableScrollPropagation(container);
+
+                const form = container.querySelector('.map-location-search-bar');
+                const input = container.querySelector('.map-location-search-input');
+                const clearBtn = container.querySelector('.map-location-search-clear');
+                const resultsPanel = container.querySelector('.map-location-search-results');
+                const statusEl = container.querySelector('.map-location-search-status');
+                const listEl = container.querySelector('.map-location-search-list');
+
+                let currentResults = [];
+                let activeIndex = -1;
+                let debounceTimer = null;
+                let activeController = null;
+                let requestSeq = 0;
+
+                function updateExpandedState(isOpen) {
+                    resultsPanel.hidden = !isOpen;
+                    input.setAttribute('aria-expanded', String(isOpen));
+                }
+
+                function setActiveIndex(nextIndex) {
+                    const buttons = listEl.querySelectorAll('.map-location-search-option');
+                    if (!buttons.length) {
+                        activeIndex = -1;
+                        return;
+                    }
+                    activeIndex = ((nextIndex % buttons.length) + buttons.length) % buttons.length;
+                    buttons.forEach((btn, idx) => {
+                        const isActive = idx === activeIndex;
+                        btn.classList.toggle('is-active', isActive);
+                        btn.setAttribute('aria-selected', String(isActive));
+                    });
+                }
+
+                function showStatus(message, isError = false) {
+                    listEl.replaceChildren();
+                    currentResults = [];
+                    activeIndex = -1;
+                    statusEl.textContent = message;
+                    statusEl.classList.toggle('is-error', isError);
+                    statusEl.hidden = false;
+                    updateExpandedState(true);
+                }
+
+                function clearRenderedResults() {
+                    currentResults = [];
+                    activeIndex = -1;
+                    listEl.replaceChildren();
+                    statusEl.hidden = true;
+                    updateExpandedState(false);
+                }
+
+                function selectResult(result) {
+                    if (!result) return;
+                    clearTimeout(debounceTimer);
+                    if (activeController) {
+                        activeController.abort();
+                        activeController = null;
+                    }
+                    input.value = result.primary;
+                    clearBtn.hidden = !input.value;
+                    clearRenderedResults();
+                    panAndZoomToSearchLocation(result);
+                }
+
+                function renderResults(results) {
+                    currentResults = results.slice(0, LOCATION_SEARCH_MAX_RESULTS);
+                    activeIndex = -1;
+                    listEl.replaceChildren();
+
+                    if (!currentResults.length) {
+                        showStatus('No matching locations found.');
+                        return;
+                    }
+
+                    statusEl.hidden = true;
+                    currentResults.forEach((item, index) => {
+                        const li = document.createElement('li');
+                        li.setAttribute('role', 'presentation');
+
+                        const optionBtn = document.createElement('button');
+                        optionBtn.type = 'button';
+                        optionBtn.className = 'map-location-search-option';
+                        optionBtn.setAttribute('role', 'option');
+                        optionBtn.setAttribute('aria-selected', 'false');
+
+                        const primaryEl = document.createElement('span');
+                        primaryEl.className = 'map-location-search-primary';
+                        primaryEl.textContent = item.primary;
+                        optionBtn.appendChild(primaryEl);
+
+                        if (item.secondary) {
+                            const secondaryEl = document.createElement('span');
+                            secondaryEl.className = 'map-location-search-secondary';
+                            secondaryEl.textContent = item.secondary;
+                            optionBtn.appendChild(secondaryEl);
+                        }
+
+                        optionBtn.addEventListener('click', () => selectResult(item));
+                        optionBtn.addEventListener('mouseenter', () => setActiveIndex(index));
+
+                        li.appendChild(optionBtn);
+                        listEl.appendChild(li);
+                    });
+                    updateExpandedState(true);
+                }
+
+                async function executeSearch(rawQuery) {
+                    const query = String(rawQuery || '').trim();
+                    clearTimeout(debounceTimer);
+                    if (activeController) {
+                        activeController.abort();
+                        activeController = null;
+                    }
+
+                    if (!query) {
+                        currentResults = [];
+                        activeIndex = -1;
+                        listEl.replaceChildren();
+                        statusEl.hidden = true;
+                        updateExpandedState(false);
+                        return;
+                    }
+
+                    const mySeq = ++requestSeq;
+                    activeController = new AbortController();
+                    showStatus('Searching...');
+
+                    try {
+                        const results = await searchMapLocations(query, activeController.signal);
+                        if (mySeq !== requestSeq) return;
+                        renderResults(results);
+                    } catch (error) {
+                        if (error && error.name === 'AbortError') return;
+                        if (mySeq !== requestSeq) return;
+                        showStatus('Unable to search locations right now.', true);
+                    } finally {
+                        if (mySeq === requestSeq) {
+                            activeController = null;
+                        }
+                    }
+                }
+
+                form.addEventListener('submit', (event) => {
+                    event.preventDefault();
+                    if (!resultsPanel.hidden && activeIndex >= 0 && currentResults[activeIndex]) {
+                        selectResult(currentResults[activeIndex]);
+                        return;
+                    }
+                    const query = input.value.trim();
+                    if (!query) {
+                        input.focus();
+                        return;
+                    }
+                    executeSearch(query);
+                });
+
+                input.addEventListener('input', () => {
+                    const query = input.value.trim();
+                    clearBtn.hidden = !input.value;
+                    clearTimeout(debounceTimer);
+                    if (activeController) {
+                        activeController.abort();
+                        activeController = null;
+                    }
+                    clearRenderedResults();
+                    if (!query || query.length < 2) {
+                        return;
+                    }
+                    debounceTimer = setTimeout(() => {
+                        executeSearch(query);
+                    }, 380);
+                });
+
+                input.addEventListener('focus', () => {
+                    if (currentResults.length && input.value.trim()) {
+                        updateExpandedState(true);
+                    }
+                });
+
+                container.addEventListener('keydown', (event) => {
+                    event.stopPropagation();
+                    if (event.key === 'Escape') {
+                        updateExpandedState(false);
+                        input.blur();
+                        return;
+                    }
+                    if (event.key === 'ArrowDown' && currentResults.length) {
+                        event.preventDefault();
+                        if (resultsPanel.hidden) updateExpandedState(true);
+                        setActiveIndex(activeIndex < 0 ? 0 : activeIndex + 1);
+                        return;
+                    }
+                    if (event.key === 'ArrowUp' && currentResults.length) {
+                        event.preventDefault();
+                        if (resultsPanel.hidden) updateExpandedState(true);
+                        setActiveIndex(activeIndex <= 0 ? currentResults.length - 1 : activeIndex - 1);
+                    }
+                });
+
+                clearBtn.addEventListener('click', () => {
+                    clearTimeout(debounceTimer);
+                    if (activeController) {
+                        activeController.abort();
+                        activeController = null;
+                    }
+                    requestSeq += 1;
+                    input.value = '';
+                    clearBtn.hidden = true;
+                    currentResults = [];
+                    activeIndex = -1;
+                    listEl.replaceChildren();
+                    statusEl.hidden = true;
+                    updateExpandedState(false);
+                    input.focus();
+                });
+
+                document.addEventListener('click', (event) => {
+                    if (!container.contains(event.target)) {
+                        updateExpandedState(false);
+                    }
+                });
+
+                reportingMap.on('mousedown dragstart zoomstart', () => {
+                    updateExpandedState(false);
+                });
+
+                return container;
+            }
+        });
+
+        reportingMap.addControl(new MapLocationSearchControl());
+
     }
 
     function initReportingMap() {
@@ -26735,6 +27986,14 @@
         })
             .setView([initialView.lat, initialView.lon], initialView.zoom);
         window.reportingMap = reportingMap;
+        installSkyMonitorLocationSearch(reportingMap);
+        if (reportingMap.attributionControl) {
+            reportingMap.attributionControl.setPrefix(
+                '<a href="https://leafletjs.com" target="_blank" rel="noopener noreferrer" title="A JavaScript library for interactive maps">' +
+                '<svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="12" height="8" viewBox="0 0 12 8" class="leaflet-attribution-flag">' +
+                '<path fill="#4C7BE1" d="M0 0h12v4H0z"/><path fill="#FFD500" d="M0 4h12v3H0z"/><path fill="#E0BC00" d="M0 7h12v1H0z"/></svg> Leaflet</a>'
+            );
+        }
         syncReportingMapInteractionMode();
         reportingMap.on('click', openReportingAlertPopupFromMapClick);
         reportingMap.on('mousemove', syncReportingAlertHoverCursor);
@@ -26742,6 +28001,9 @@
         const reportingBasemapPane = reportingMap.createPane('reporting-basemap');
         reportingBasemapPane.style.zIndex = 180;
         reportingBasemapPane.style.pointerEvents = 'none';
+        const reportingRadarPane = reportingMap.createPane('reporting-radar');
+        reportingRadarPane.style.zIndex = 250;
+        reportingRadarPane.style.pointerEvents = 'none';
         const reportingLabelsPane = reportingMap.createPane('reporting-map-labels');
         reportingLabelsPane.style.zIndex = 390;
         reportingLabelsPane.style.pointerEvents = 'none';
@@ -26794,7 +28056,7 @@
         reportingMapLabelsLayer = L_ref.tileLayer('https://{s}.basemaps.cartocdn.com/rastertiles/voyager_only_labels/{z}/{x}/{y}{r}.png?key=cb1_2ehr_1_46de56c8f59b2315b9ea2d11', {
             subdomains: 'abcd', maxZoom: 19, noWrap: true, pane: 'reporting-map-labels'
         });
-        _syncReportingMapBasemap(!isNightAtStation);
+        syncReportingMapDayNightState();
 
         // Layer 2 — LibreWXR live composite; historical mode swaps in IEM.
         setReportingRadarLayerForLocation();
@@ -26995,6 +28257,7 @@
             body = text.slice(bodyStart).trim();
         }
         body = body.split(/\n\s*(?:&&|LAT\.\.\.|\$\$)/i)[0].trim();
+        body = stripNwsProductCodeLines(body);
         const instructionMatch = body.match(
             /(?:^|\n)\s*PRECAUTIONARY\/PREPAREDNESS ACTIONS[^\n]*(?:\n|$)/i
         );
@@ -27080,6 +28343,7 @@
             [fallbackTimeInfo.label, fallbackTimeInfo.value
                 ? formatReportTime(fallbackTimeInfo.value) : ''],
             [fallbackTimeInfo.actorLabel, formatNwsIssuedBy('', props.wfo)],
+            ['Area', String(props.areaDesc || '')],
             ['Valid through', reportingAlertExpiryValue(props)
                 ? formatReportingDateTimeNoSeconds(reportingAlertExpiryValue(props)) : ''],
             ['Alert text', 'Alert text is temporarily unavailable. Please try again later. (Code: ALERT-502-UPSTREAM)']
@@ -27161,6 +28425,9 @@
                      [productTimeInfo.label, productTimeInfo.value
                          ? formatReportTime(productTimeInfo.value) : ''],
                      [productTimeInfo.actorLabel, formatNwsIssuedBy(sections.issuer, wfo)],
+                     ['Area', nwsAreaFromIemUgcs(payload.ugcs) ||
+                         nwsAreaFromProductText(matchingProduct.text) ||
+                         String(props.areaDesc || '')],
                      ['Valid through', validThrough
                          ? formatReportingDateTimeNoSeconds(validThrough) : ''],
                      ['Alert text', sections.description],
@@ -27310,6 +28577,59 @@
                 ? featureDate.getUTCFullYear()
                 : 0);
         return !featureYear || featureYear === wanted.year;
+    }
+
+    // NWS API fallback for live storm-based warning polygons, shaped like
+    // IEM sbw.geojson features so the existing map code can draw them.
+    async function fetchNwsApiLiveWarningPolygons() {
+        const events = [
+            'Tornado Warning', 'Severe Thunderstorm Warning', 'Flash Flood Warning',
+            'Special Marine Warning', 'Snow Squall Warning', 'Extreme Wind Warning',
+            'Dust Storm Warning'
+        ];
+        try {
+            const url = 'https://api.weather.gov/alerts/active?status=actual&event=' +
+                encodeURIComponent(events.join(','));
+            const response = await fetch(url, {
+                cache: 'no-store',
+                headers: { 'Accept': 'application/geo+json' }
+            });
+            if (!response.ok) return [];
+            const payload = await response.json();
+            const out = [];
+            (payload.features || []).forEach(function(feature) {
+                if (!feature || !feature.geometry) return;
+                const props = feature.properties || {};
+                const params = props.parameters || {};
+                const vtecList = (Array.isArray(params.VTEC) ? params.VTEC : [params.VTEC])
+                    .filter(function(v) { return typeof v === 'string' && v.trim(); });
+                const identity = vtecList.map(parseNwsRadarVtecIdentity)
+                    .find(function(item) { return item && item.significance === 'W'; });
+                if (!identity) return;
+                out.push({
+                    type: 'Feature',
+                    geometry: feature.geometry,
+                    properties: Object.assign({}, props, {
+                        id: props.id || feature.id || '',
+                        product_identifier: props.id || feature.id || '',
+                        phenomena: identity.phenomena,
+                        significance: identity.significance,
+                        wfo: identity.wfo,
+                        eventid: Number(identity.eventid),
+                        year: identity.year,
+                        type: props.event || '',
+                        issue: props.sent || props.effective || '',
+                        expire: props.ends || props.expires || '',
+                        VTEC: vtecList,
+                        nwsApiFallback: true
+                    })
+                });
+            });
+            return out;
+        } catch (error) {
+            console.warn('[SkyMonitor] NWS API warning fallback failed:', error);
+            return [];
+        }
     }
 
     function openDeepLinkedNwsRadarAlert() {
@@ -27465,6 +28785,7 @@
         const fallback = reportingPopupDetailRows([
             ['Issued', props.issue ? formatReportTime(props.issue) : ''],
             ['Issued by', formatNwsIssuedBy('', props.wfo)],
+            ['Area', String(props.areaDesc || '')],
             ['Valid through', props.expire
                 ? formatReportingDateTimeNoSeconds(props.expire) : ''],
             ['Alert text', 'The Special Weather Statement text is temporarily unavailable.']
@@ -27486,6 +28807,8 @@
             return reportingPopupDetailRows([
                 ['Issued', props.issue ? formatReportTime(props.issue) : ''],
                 ['Issued by', formatNwsIssuedBy(sections.issuer, props.wfo)],
+                ['Area', nwsAreaFromProductText(text, props.segmentnum) ||
+                    String(props.areaDesc || '')],
                 ['Valid through', props.expire
                     ? formatReportingDateTimeNoSeconds(props.expire) : ''],
                 ['Alert text', sections.description || text],
@@ -27662,21 +28985,48 @@
         // still show active NWS polygons, and a U.S. location should still
         // show Canadian polygons whenever they are in the map view.
         try {
+            // Download every polygon feed first (side by side), then clear
+            // and redraw the layer in one uninterrupted step. Clearing before
+            // the downloads left the map empty until they finished, which
+            // made every polygon blink on each refresh.
+            const prefetchAlertFeed = function(url, options) {
+                return fetch(url, options).then(function(response) {
+                    if (!response.ok) return { ok: false };
+                    return response.json().then(function(payload) {
+                        return { ok: true, json: function() { return payload; } };
+                    });
+                }).catch(function(error) {
+                    console.warn('[SkyMonitor] Map alert feed failed:', url, error);
+                    return { ok: false };
+                });
+            };
+            // Fetch the full Canadian alert footprint rather than tying
+            // the feed to the weather-location country or current
+            // viewport. Leaflet will only display the polygons in view.
+            var canadaAlertUrl = ENVIRONMENT_CANADA_ALERTS_URL +
+                '?f=json&lang=en-CA&limit=200&bbox=-141,41,-52,84';
+            const prefetchedAlertFeeds = await Promise.all([
+                prefetchAlertFeed(canadaAlertUrl, {
+                    cache: 'no-store',
+                    headers: { 'Accept': 'application/geo+json, application/json' }
+                }),
+                prefetchAlertFeed('https://mesonet.agron.iastate.edu/geojson/sbw.geojson'),
+                // IEM's SPS GeoJSON service returns only statements with
+                // storm-based polygons, excluding county-based SPS alerts.
+                prefetchAlertFeed('https://mesonet.agron.iastate.edu/geojson/sps.py', {
+                    cache: 'no-store',
+                    headers: { 'Accept': 'application/geo+json, application/json' }
+                })
+            ]);
+            // Nothing below waits on the network, so the old polygons are
+            // replaced by the new ones without an empty frame in between.
             alertPolygonLayer.clearLayers();
             removeReportingPopupEntries('nws');
             removeReportingPopupEntries('environment-canada');
             try {
-                // Fetch the full Canadian alert footprint rather than tying
-                // the feed to the weather-location country or current
-                // viewport. Leaflet will only display the polygons in view.
-                var canadaAlertUrl = ENVIRONMENT_CANADA_ALERTS_URL +
-                    '?f=json&lang=en-CA&limit=200&bbox=-141,41,-52,84';
-                var canadaRes = await fetch(canadaAlertUrl, {
-                    cache: 'no-store',
-                    headers: { 'Accept': 'application/geo+json, application/json' }
-                });
+                var canadaRes = prefetchedAlertFeeds[0];
                 if (canadaRes.ok) {
-                    var canadaPayload = await canadaRes.json();
+                    var canadaPayload = canadaRes.json();
                     var canadaFeatures = Array.isArray(canadaPayload.features)
                         ? canadaPayload.features : [];
                     var seenCanadaAlerts = {};
@@ -27744,9 +29094,33 @@
                 console.warn('[SkyMonitor] Environment Canada map alerts failed:', e);
             }
             try {
-                const sbwRes = await fetch('https://mesonet.agron.iastate.edu/geojson/sbw.geojson');
-                if (sbwRes.ok) {
-                    const sbwData = await sbwRes.json();
+                let sbwRes = prefetchedAlertFeeds[1];
+                let sbwPayload = sbwRes.ok ? sbwRes.json() : null;
+                const iemSbwUsable = !!(sbwPayload && Array.isArray(sbwPayload.features));
+                const iemHasDeepLink = iemSbwUsable && NWS_RADAR_DEEP_LINK_VTEC &&
+                    sbwPayload.features.some(function(f) {
+                        return f && nwsRadarAlertMatchesDeepLink(f.properties);
+                    });
+                // Live warning polygons normally come from IEM. When IEM is
+                // down (or is missing a linked live warning), fall back to the
+                // NWS API so live alerts and archive links keep working.
+                if (!iemSbwUsable || (NWS_RADAR_DEEP_LINK_VTEC && !iemHasDeepLink)) {
+                    const nwsFallback = await fetchNwsApiLiveWarningPolygons();
+                    if (nwsFallback.length) {
+                        const merged = iemSbwUsable ? sbwPayload.features.slice() : [];
+                        nwsFallback.forEach(function(f) {
+                            if (iemSbwUsable && merged.some(function(existing) {
+                                return nwsRadarAlertIdentityMatches(
+                                    existing.properties, f.properties);
+                            })) return;
+                            merged.push(f);
+                        });
+                        sbwPayload = { features: merged };
+                        sbwRes = { ok: true };
+                    }
+                }
+                if (sbwRes.ok && sbwPayload) {
+                    const sbwData = sbwPayload;
                     // phenomena codes for short-fused warnings
                     const supportedShortFusedPhenomena = new Set([
                         'TO', 'SV', 'FF', 'MA', 'SQ', 'EW', 'DS'
@@ -27819,17 +29193,9 @@
                 console.warn('[SkyMonitor] NWS map alerts failed:', e);
             }
             try {
-                // IEM's SPS GeoJSON service returns only statements with
-                // storm-based polygons, excluding county-based SPS alerts.
-                const spsRes = await fetch(
-                    'https://mesonet.agron.iastate.edu/geojson/sps.py',
-                    {
-                        cache: 'no-store',
-                        headers: { 'Accept': 'application/geo+json, application/json' }
-                    }
-                );
+                const spsRes = prefetchedAlertFeeds[2];
                 if (spsRes.ok) {
-                    const spsData = await spsRes.json();
+                    const spsData = spsRes.json();
                     registerIemSpsPolygons(
                         spsData.features,
                         L_ref,
@@ -27943,11 +29309,14 @@
         const wpcUrl = WEATHER_WORKER_URL + '/api/weather/mpd?bbox=' +
             encodeURIComponent(extent.map(function(value) { return value.toFixed(4); }).join(','));
 
-        const spcRequest = _weatherFetch(spcUrl, undefined, 9000)
+        let mdFetchFailed = false;
+        const spcRequest = _weatherFetchRetry(spcUrl, undefined)
             .then(function(response) {
-                return response.ok ? response.json() : null;
+                if (!response.ok) throw new Error('SPC MD ' + response.status);
+                return response.json();
             })
             .then(function(payload) {
+                if (!payload || payload.error || !Array.isArray(payload.features)) throw new Error('SPC MD bad payload');
                 return Array.isArray(payload && payload.features)
                     ? payload.features.filter(function(feature) {
                         return feature && feature.geometry &&
@@ -27955,21 +29324,35 @@
                     })
                     : [];
             })
-            .catch(function() { return []; });
-        const wpcRequest = _weatherFetch(wpcUrl, undefined, 9000)
+            .catch(function() { mdFetchFailed = true; return null; });
+        const wpcRequest = _weatherFetchRetry(wpcUrl, undefined)
             .then(function(response) {
-                return response.ok ? response.json() : null;
+                if (!response.ok) throw new Error('WPC MPD ' + response.status);
+                return response.json();
             })
             .then(function(payload) {
-                return Array.isArray(payload && payload.mpds) ? payload.mpds : [];
+                if (!payload || !Array.isArray(payload.mpds)) throw new Error('WPC MPD bad payload');
+                return payload.mpds;
             })
-            .catch(function() { return []; });
+            .catch(function() { mdFetchFailed = true; return null; });
 
         const request = { key: key, promise: null };
         request.promise = Promise.all([spcRequest, wpcRequest])
             .then(function(results) {
-                const data = { spcFeatures: results[0], wpcMpds: results[1] };
-                if (spcWpcMdsMapRequest === request) {
+                // A failed feed falls back to the last good result for it
+                // (expired items are filtered at render) and is not cached,
+                // so the next load tries again instead of showing nothing.
+                const last = window._spcWpcMdsLastGood || { spcFeatures: [], wpcMpds: [] };
+                const data = {
+                    spcFeatures: results[0] || last.spcFeatures || [],
+                    wpcMpds: results[1] || last.wpcMpds || [],
+                    partial: mdFetchFailed
+                };
+                window._spcWpcMdsLastGood = {
+                    spcFeatures: results[0] || last.spcFeatures || [],
+                    wpcMpds: results[1] || last.wpcMpds || []
+                };
+                if (spcWpcMdsMapRequest === request && !mdFetchFailed) {
                     spcWpcMdsMapCache = { key: key, ts: Date.now(), data: data };
                 }
                 return data;
@@ -28160,14 +29543,51 @@
             (expiry ? ' \u00B7 ' + escapeHtml(expiry) : '');
     }
 
+    // Official discussion text survives map re-renders (which rebuild every
+    // entry), so a refresh never drops already-loaded text back to "Loading".
+    const reportingDiscussionTextCache = new Map();
+    function reportingDiscussionCacheKey(entry) {
+        return (entry.provider || '') + ':' +
+            (entry.discussionNumber || entry.officialUrl || entry.popupKey || '');
+    }
+    // A response body can stall after headers arrive (the fetch deadline
+    // only covers the headers), which would leave the load pending forever.
+    function reportingReadBodyWithTimeout(promise, ms) {
+        return Promise.race([promise, new Promise(function(_, reject) {
+            setTimeout(function() { reject(new Error('Discussion body timed out')); }, ms);
+        })]);
+    }
+    function refreshOpenReportingDiscussionPopup(entry) {
+        if (entry && entry.detail) {
+            try { updateReportingPopupEntry(entry, entry.detail); } catch (e) {}
+        }
+    }
+
     function loadReportingDiscussionDetails(entry) {
         if (!entry) return Promise.resolve('');
+        if (!entry.discussionText) {
+            const cached = reportingDiscussionTextCache.get(reportingDiscussionCacheKey(entry));
+            if (cached) {
+                // The cached text has its header (issue time, Valid line)
+                // filtered out, so restore the timing parsed from the original.
+                entry.discussionText = cached.text;
+                if (cached.area) entry.area = cached.area;
+                if (cached.issued) entry.issued = cached.issued;
+                if (cached.expires) entry.expires = cached.expires;
+                if (cached.validWindow) entry.validWindow = cached.validWindow;
+            }
+        }
         if (entry.discussionText) {
             entry.discussionText = prepareReportingDiscussionText(
                 entry,
                 entry.discussionText
             );
             entry.detail = reportingDiscussionDetail(entry, entry.discussionText);
+            refreshOpenReportingDiscussionPopup(entry);
+            if (typeof entry.refreshPopupTiming === 'function') {
+                try { entry.refreshPopupTiming(Date.now()); } catch (err) {}
+            }
+            scheduleSpcWpcMdsExpiryCheck();
             return Promise.resolve(entry.detail);
         }
         if (entry._discussionLoadPromise) return entry._discussionLoadPromise;
@@ -28177,21 +29597,21 @@
                 if (entry.provider === 'WPC' && entry.discussionNumber) {
                     const detailUrl = WEATHER_WORKER_URL + '/api/weather/mpd?id=' +
                         encodeURIComponent(entry.discussionNumber);
-                    const response = await _weatherFetch(detailUrl, {
+                    const response = await _weatherFetchRetry(detailUrl, {
                         cache: 'no-store'
-                    }, 9000);
+                    });
                     if (!response.ok) throw new Error('WPC discussion ' + response.status);
-                    const product = await response.json();
+                    const product = await reportingReadBodyWithTimeout(response.json(), 15000);
                     officialText = String(product && product.discussionText || '').trim();
                     if (product && product.area) entry.area = product.area;
                     if (product && product.issued) entry.issued = product.issued;
                     if (product && product.validWindow) entry.validWindow = product.validWindow;
                 } else {
-                    const response = await _weatherFetch(entry.officialUrl, {
+                    const response = await _weatherFetchRetry(entry.officialUrl, {
                         cache: 'no-store'
-                    }, 9000);
+                    });
                     if (!response.ok) throw new Error('Official discussion ' + response.status);
-                    const html = await response.text();
+                    const html = await reportingReadBodyWithTimeout(response.text(), 15000);
                     officialText = reportingDiscussionTextFromHtml(html);
                 }
                 if (officialText) {
@@ -28200,15 +29620,33 @@
                         officialText
                     );
                     entry.discussionUnavailable = '';
+                    entry._detailRetries = 0;
+                    reportingDiscussionTextCache.set(
+                        reportingDiscussionCacheKey(entry), {
+                            text: entry.discussionText,
+                            area: entry.area || '',
+                            issued: entry.issued || '',
+                            expires: entry.expires || '',
+                            validWindow: entry.validWindow || ''
+                        });
                 } else {
                     throw new Error('Official discussion text is unavailable');
                 }
             } catch (error) {
-                entry.discussionUnavailable = entry.provider === 'WPC'
-                    ? 'The official WPC discussion text is temporarily unavailable.'
-                    : 'The official discussion text is temporarily unavailable.';
+                // Keep showing the loading text and try again shortly.
+                entry.discussionUnavailable = '';
+                entry._detailRetries = (entry._detailRetries || 0) + 1;
+                setTimeout(function() {
+                    if (!entry.discussionText && (reportingPopupEntries.indexOf(entry) !== -1 ||
+                        entry._mdToken === spcWpcMdsRenderToken)) {
+                        loadReportingDiscussionDetails(entry).catch(function() {});
+                    }
+                }, Math.min(30000, 3000 * entry._detailRetries));
             }
             entry.detail = reportingDiscussionDetail(entry, entry.discussionText);
+            // Push the result into an already-open popup; background retries
+            // otherwise update the entry without touching what's on screen.
+            refreshOpenReportingDiscussionPopup(entry);
             if (typeof entry.refreshPopupTiming === 'function') {
                 entry.refreshPopupTiming(Date.now());
             }
@@ -28224,6 +29662,15 @@
     }
 
     function prepareReportingDiscussionEntry(entry) {
+        const cachedMd = !entry.discussionText &&
+            reportingDiscussionTextCache.get(reportingDiscussionCacheKey(entry));
+        if (cachedMd) {
+            entry.discussionText = cachedMd.text;
+            if (cachedMd.area) entry.area = cachedMd.area;
+            if (cachedMd.issued) entry.issued = cachedMd.issued;
+            if (cachedMd.expires) entry.expires = cachedMd.expires;
+            if (cachedMd.validWindow) entry.validWindow = cachedMd.validWindow;
+        }
         if (entry.discussionText) {
             entry.discussionText = prepareReportingDiscussionText(
                 entry,
@@ -28298,10 +29745,68 @@
         }
     }
 
+    let spcWpcMdsRenderToken = 0;
+    // Adds a discussion polygon only once its expiry is known and still in
+    // the future. When the feed omits the expiry, the official text (which
+    // holds the valid window) is loaded first, so a recently expired
+    // discussion never flashes on the map.
+    // Discussion outlines already on the map, by discussion, while a refresh
+    // is drawing their replacements.
+    let spcWpcMdsPreviousLayers = {};
+    function addSpcWpcMdWhenActive(layer, popupEntry, token) {
+        popupEntry._mdToken = token;
+        // Keep the outline that is already on the map until this one is
+        // ready to take its place, so a refresh never blinks it off and on.
+        const mdKey = String(popupEntry.popupKey || '');
+        layer._skyMdKey = mdKey;
+        const previousLayer = mdKey ? spcWpcMdsPreviousLayers[mdKey] : null;
+        if (previousLayer) delete spcWpcMdsPreviousLayers[mdKey];
+        function dropPrevious() {
+            if (previousLayer && spcWpcMdsLayer &&
+                spcWpcMdsLayer.hasLayer(previousLayer)) {
+                spcWpcMdsLayer.removeLayer(previousLayer);
+            }
+        }
+        function add() {
+            if (token !== spcWpcMdsRenderToken || !spcWpcMdsVisible || !spcWpcMdsLayer) return;
+            dropPrevious();
+            const expiryMs = reportingDiscussionExpirationMs(popupEntry);
+            if (expiryMs != null && expiryMs <= Date.now()) return;
+            if (spcWpcMdsLayer.hasLayer(layer)) return;
+            layer.addTo(spcWpcMdsLayer);
+            registerReportingPopup(layer, Object.assign(popupEntry, {
+                source: 'spc-wpc-discussions'
+            }));
+            syncReportingMapLayers();
+            scheduleSpcWpcMdsExpiryCheck();
+        }
+        const expiryMs = reportingDiscussionExpirationMs(popupEntry);
+        if (expiryMs != null) {
+            if (expiryMs <= Date.now()) { dropPrevious(); return; }
+            add();
+            if (!popupEntry.discussionText) popupEntry.loadDetails().catch(function() {});
+            return;
+        }
+        popupEntry.loadDetails().then(add, add);
+    }
+
     function renderSpcWpcMdsOnMap(data) {
         if (!spcWpcMdsLayer || !window.L) return;
         const L_ref = window.L;
-        spcWpcMdsLayer.clearLayers();
+        const renderToken = ++spcWpcMdsRenderToken;
+        // Do not empty the layer up front. Each discussion that is still
+        // active is swapped for its new outline in place; whatever is left
+        // over (ended or no longer in the feed) is removed at the end.
+        spcWpcMdsPreviousLayers = {};
+        const unkeyedPreviousLayers = [];
+        spcWpcMdsLayer.getLayers().forEach(function(previousLayer) {
+            const key = previousLayer && previousLayer._skyMdKey;
+            if (key && !spcWpcMdsPreviousLayers[key]) spcWpcMdsPreviousLayers[key] = previousLayer;
+            else unkeyedPreviousLayers.push(previousLayer);
+        });
+        unkeyedPreviousLayers.forEach(function(previousLayer) {
+            spcWpcMdsLayer.removeLayer(previousLayer);
+        });
         removeReportingPopupEntries('spc-wpc-discussions');
 
         ((data && data.spcFeatures) || []).forEach(function(feature, index) {
@@ -28396,13 +29901,7 @@
                 expires: expireTime,
                 discussionText: narrative
             });
-            const expiryMs = reportingDiscussionExpirationMs(popupEntry);
-            if (expiryMs != null && expiryMs <= Date.now()) return;
-            layer.addTo(spcWpcMdsLayer);
-            registerReportingPopup(layer, Object.assign(popupEntry, {
-                source: 'spc-wpc-discussions'
-            }));
-            popupEntry.loadDetails().catch(function() {});
+            addSpcWpcMdWhenActive(layer, popupEntry, renderToken);
         });
 
         ((data && data.wpcMpds) || []).forEach(function(mpd, index) {
@@ -28473,13 +29972,16 @@
                 validWindow: validWindow,
                 discussionText: narrative
             });
-            const expiryMs = reportingDiscussionExpirationMs(popupEntry);
-            if (expiryMs != null && expiryMs <= Date.now()) return;
-            layer.addTo(spcWpcMdsLayer);
-            registerReportingPopup(layer, Object.assign(popupEntry, {
-                source: 'spc-wpc-discussions'
-            }));
+            addSpcWpcMdWhenActive(layer, popupEntry, renderToken);
         });
+        // Anything not claimed above has ended or left the feed.
+        Object.keys(spcWpcMdsPreviousLayers).forEach(function(key) {
+            const leftover = spcWpcMdsPreviousLayers[key];
+            if (leftover && spcWpcMdsLayer.hasLayer(leftover)) {
+                spcWpcMdsLayer.removeLayer(leftover);
+            }
+        });
+        spcWpcMdsPreviousLayers = {};
         syncReportingMapLayers();
         scheduleSpcWpcMdsExpiryCheck();
     }
@@ -28497,6 +29999,12 @@
                 !spcWpcMdsVisible || historicalRadarState.active ||
                 key !== reportingSpcWpcMdsBoundsKey(reportingMap.getBounds())) return;
             renderSpcWpcMdsOnMap(data);
+            if (data && data.partial) {
+                clearTimeout(window._spcWpcMdsRetryTimer);
+                window._spcWpcMdsRetryTimer = setTimeout(function() {
+                    if (generation === spcWpcMdsLoadGeneration) loadSpcWpcMdsOnMap();
+                }, 8000);
+            }
         } catch (error) {
             if (generation === spcWpcMdsLoadGeneration) {
                 console.warn('[SkyMonitor] SPC/WPC discussion map overlays failed:', error);
@@ -28544,7 +30052,7 @@
         if (/^Department of Hig(?:hways)?$/i.test(source)) {
             return 'Department of Highways';
         }
-        if (/^Park\/Forest Servi(?:ce)?$/i.test(source)) {
+        if (/^Park\/Forest\s+(?:Srvc\.?|Srv\.?|Serv(?:i(?:ce)?)?)$/i.test(source)) {
             return 'Park/Forest Service';
         }
         return source;
@@ -28555,7 +30063,11 @@
         const stateValue = locationState
             ? locationState[1].toUpperCase()
             : String(state || '').trim();
-        return [String(county || '').trim(), stateValue]
+        let countyValue = String(county || '').replace(/\s+/g, ' ').trim();
+        if (/^District of Columb(?:i(?:a)?)?$/i.test(countyValue)) {
+            countyValue = 'District of Columbia';
+        }
+        return [countyValue, stateValue]
             .filter(Boolean)
             .join(', ');
     }
@@ -28582,8 +30094,6 @@
 
         // NWS Local Storm Reports via IEM MESONET
         try {
-            lsrLayer.clearLayers();
-            removeReportingPopupEntries('iem-lsr');
             const lsrUrl = isHistorical
                 ? 'https://mesonet.agron.iastate.edu/geojson/lsr.php?sts=' +
                     encodeURIComponent(_historicalRadarIso(
@@ -28603,6 +30113,9 @@
                 : await fetch(lsrUrl).then(function(response) {
                     return response.ok ? response.json() : null;
                 });
+            // Swap only after the download so reports do not blink.
+            lsrLayer.clearLayers();
+            removeReportingPopupEntries('iem-lsr');
             if (lsrData) {
                     const LSR_ICON_TYPES = { tornado:'Tornado / Funnel Cloud', funnel:'Tornado / Funnel Cloud', hail:'Hail', wind:'Wind Damage', wnd:'Wind Damage', tstm:'Thunderstorm', flood:'Flooding', snow:'Heavy Snow', rain:'Rain', ice:'Ice / Freezing Rain', lightning:'Lightning Strike', fire:'Fire', dust:'Dust Storm', fog:'Fog', trop:'Tropical Cyclone', cyclone:'Tropical Cyclone' };
                  const LSR_COLORS = { tornado:'#ff1744', funnel:'#90a4ae', hail:'#e0f7fa', wind:'#ff9100', wnd:'#ff9100', tstm:'#ffeb3b', flood:'#00e676', snow:'#ffffff', rain:'#4fc3f7', fire:'#ff5722', ice:'#81d4fa', lightning:'#90a4ae', dust:'#c8a800', fog:'#90a4ae', trop:'#e040fb', cyclone:'#e040fb' };
@@ -28689,12 +30202,17 @@
                     });
                 });
             }
-        } catch(e) { console.warn('LSR fetch error:', e); }
+        } catch(e) {
+            console.warn('LSR fetch error:', e);
+            // Never leave live reports on an archived frame.
+            if (isHistorical) {
+                lsrLayer.clearLayers();
+                removeReportingPopupEntries('iem-lsr');
+            }
+        }
 
         // SkyMonitor user reports
         try {
-            userReportLayer.clearLayers();
-            removeReportingPopupEntries('skymonitor-reports');
             const payload = isHistorical
                 ? await _fetchHistoricalRadarJson(
                     'skymonitor-reports',
@@ -28704,6 +30222,9 @@
                 : await fetch(REPORTS_WORKER_URL).then(function(response) {
                     return response.ok ? response.json() : null;
                 });
+            // Swap only after the download so reports do not blink.
+            userReportLayer.clearLayers();
+            removeReportingPopupEntries('skymonitor-reports');
             if (payload) {
                 const reports = Array.isArray(payload) ? payload : (payload.reports || []);
                 const maxAgeMs = showOlder ? 48 * 3600 * 1000 : FRESH_MS;
@@ -28906,22 +30427,96 @@
         return true;
     }
 
-    // Catch only uncaught same-origin script errors. Expected request aborts,
-    // cross-origin script failures, and resource-load events are not user errors.
-    window.addEventListener('error', function(event) {
-        if (!event || (!event.error && !event.message) ||
-            event.message === 'Script error.' ||
-            (event.error && event.error.name === 'AbortError')) return;
-        if (event.filename) {
-            try {
-                if (new URL(event.filename, window.location.href).origin !== window.location.origin) return;
-            } catch (error) {}
+    function _isAbortOrNetworkFailure(errorLike) {
+        if (!errorLike) return false;
+        const name = String(errorLike.name || '');
+        const message = String(errorLike.message || (typeof errorLike === 'string' ? errorLike : '')).trim();
+        if (name === 'AbortError' || errorLike.code === 20) return true;
+        if (/^(?:Load failed|Failed to fetch|cancelled|canceled|The user aborted a request|Fetch is aborted|NetworkError when attempting to fetch resource|The Internet connection appears to be offline|A server with the specified hostname could not be found)\.?$/i.test(message)) {
+            return true;
         }
+        if (/^Weather request timed out after \d+ms$/i.test(message)) {
+            return true;
+        }
+        return false;
+    }
+
+    function _isBenignClientNoise(errorLike, rawMessage) {
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) return true;
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return true;
+        const name = String(errorLike && errorLike.name || '');
+        const message = String(rawMessage || (errorLike && errorLike.message) || (typeof errorLike === 'string' ? errorLike : '')).trim();
+        if (_isAbortOrNetworkFailure(errorLike)) return true;
+        if (name === 'NotAllowedError') return true;
+        if (/^Script error\.?$/i.test(message)) return true;
+        if (/^ResizeObserver loop (?:limit exceeded|completed with undelivered notifications)\.?$/i.test(message)) {
+            return true;
+        }
+        if (/^(?:Load failed|Failed to fetch|cancelled|canceled|NetworkError when attempting to fetch resource)\.?$/i.test(message)) {
+            return true;
+        }
+        return false;
+    }
+
+    function _isExternalOrExtensionScriptSource(sourceUrl) {
+        const value = String(sourceUrl || '').trim();
+        if (!value) return false;
+        if (/^(?:safari-extension|safari-web-extension|chrome-extension|moz-extension|webkit-masked-url|about):/i.test(value)) {
+            return true;
+        }
+        try {
+            return new URL(value, window.location.href).origin !== window.location.origin;
+        } catch (error) {
+            return true;
+        }
+    }
+
+    function _stackBelongsToSameOrigin(stackText) {
+        const text = String(stackText || '');
+        if (!text) return true;
+        if (/(?:safari-extension|safari-web-extension|chrome-extension|moz-extension|webkit-masked-url):/i.test(text)) {
+            return false;
+        }
+        const urls = text.match(/https?:\/\/[^\s)'"<>]+/gi);
+        if (!urls || !urls.length) return true;
+        return urls.some(function(url) {
+            try {
+                return new URL(url).origin === window.location.origin;
+            } catch (error) {
+                return false;
+            }
+        });
+    }
+
+    // Catch only genuine uncaught same-origin application errors. Expected
+    // request aborts, offline/background fetch cancellations, ResizeObserver
+    // notifications, browser extensions, cross-origin scripts, and resource-load
+    // events must never trigger the APP-500-CLIENT notice.
+    window.addEventListener('error', function(event) {
+        if (!event || event.defaultPrevented) return;
+        if (event.target && event.target !== window) return;
+        const err = event.error;
+        const msg = String(event.message || (err && err.message) || '').trim();
+        if (!err && !msg) return;
+        if (_isBenignClientNoise(err, msg)) return;
+        if (event.filename) {
+            if (_isExternalOrExtensionScriptSource(event.filename)) return;
+        } else if (!err && !event.lineno && !event.colno) {
+            return;
+        }
+        if (err && err.stack && !_stackBelongsToSameOrigin(err.stack)) return;
         showSkyMonitorErrorNotice('APP-500-CLIENT');
     });
     window.addEventListener('unhandledrejection', function(event) {
-        const reason = event && event.reason;
-        if (reason && (reason.name === 'AbortError' || reason.code === 20)) return;
+        if (!event || event.defaultPrevented) return;
+        const reason = event.reason;
+        if (!reason) return;
+        if (_isBenignClientNoise(reason, reason && reason.message)) return;
+        const isErrorLike = (reason instanceof Error) ||
+            (typeof DOMException !== 'undefined' && reason instanceof DOMException) ||
+            (typeof reason === 'object' && typeof reason.name === 'string' && typeof reason.message === 'string');
+        if (!isErrorLike) return;
+        if (reason.stack && !_stackBelongsToSameOrigin(reason.stack)) return;
         showSkyMonitorErrorNotice('APP-500-CLIENT');
     });
 
@@ -31548,6 +33143,7 @@
         var status = document.getElementById('tropical-route-status');
         if (status) status.textContent = '';
         if (forceRefresh) {
+            spinSkyMonitorRefreshIcon('tropical-route-refresh-icon');
             tropicalJtwcTextCache = Object.create(null);
         }
         try {
@@ -33237,13 +34833,18 @@
                         radarFrame.src = 'https://www.rainviewer.com/map.html?loc=' + lat + ',' + lon + ',8&oFa=0&oC=1&oU=0&oCS=1&oF=0&oAP=0&rmt=4&c=3&o=83&lm=1&layer=radar&sm=1&sn=1&hu=false';
                     }
                     if (document.getElementById('reporting-tab') && document.getElementById('reporting-tab').classList.contains('active')) {
+                        spinSkyMonitorRefreshIcon('reporting-map-refresh-icon');
                         loadReportingMapData();
                     }
                 } catch(e) {
-                    loadFailed = true;
-                    loadFailureCode = loadFailureCode || 'APP-500-CLIENT';
                     _markHomeDataReady();
-                    console.warn('[SkyMonitor] Optional enrichment failed:', e);
+                    if (loadGeneration === weatherLoadGeneration &&
+                        !(e && (e.name === 'AbortError' || e.code === 20))) {
+                        loadFailed = true;
+                        loadFailureCode = loadFailureCode ||
+                            (_isAbortOrNetworkFailure(e) ? 'WX-502-UPSTREAM' : 'APP-500-CLIENT');
+                        console.warn('[SkyMonitor] Optional enrichment failed:', e);
+                    }
                 }
             })();
             // Keep the launch screen until the authoritative home observation
@@ -33286,8 +34887,12 @@
                 localStorage.setItem('sm_last_sync', lastSyncTime.getTime());
             }
         } catch(e) {
-            loadFailed = true;
-            loadFailureCode = loadFailureCode || 'APP-500-CLIENT';
+            if (loadGeneration === weatherLoadGeneration &&
+                !(e && (e.name === 'AbortError' || e.code === 20))) {
+                loadFailed = true;
+                loadFailureCode = loadFailureCode ||
+                    (_isAbortOrNetworkFailure(e) ? 'WX-502-UPSTREAM' : 'APP-500-CLIENT');
+            }
         }
         // A newer location load owns the indicator. An older, slower request
         // must never hide the newer request's UPDATING state.
@@ -33356,7 +34961,7 @@
     }
 
     function syncPushLocation() {
-        if (!_swReg) return;
+        if (!_swReg || !_swReg.pushManager || !('PushManager' in window)) return;
         _swReg.pushManager.getSubscription().then(function(sub) {
             if (sub && lat && lon) {
                 fetch(SKYMONITOR_API + '/api/push/subscribe', {
@@ -34221,13 +35826,13 @@
                                         u.includes('api.openstreetmap') ||
                                         u.includes('nominatim') ||
                                         u.includes('workers.dev')) {
-                                        cache.delete(req);
+                                        cache.delete(req).catch(function() {});
                                     }
                                 });
-                            });
-                        });
+                            }).catch(function() {});
+                        }).catch(function() {});
                     });
-                });
+                }).catch(function() {});
             }
         });
     }
@@ -34242,7 +35847,7 @@
     }
 
     function checkNotifStatus() {
-        if (!_swReg || !('PushManager' in window)) return;
+        if (!_swReg || !_swReg.pushManager || !('PushManager' in window)) return;
         _swReg.pushManager.getSubscription().then(function(sub) {
             _setNotifBtnState(!!sub);
         }).catch(function() {});
@@ -34299,7 +35904,7 @@
         if (!isStandalone) {
             alert('On your phone, to receive alerts, add SkyMonitor to your Home Screen first, then reopen the app from the Home Screen icon and try again.'); return;
         }
-        if (!_swReg) { alert('Site loading is still in progress. Wait a minute, then try again.'); return; }
+        if (!_swReg || !_swReg.pushManager) { alert('Site loading is still in progress. Wait a minute, then try again.'); return; }
 
         _swReg.pushManager.getSubscription().then(function(existing) {
             if (existing) {
@@ -34507,6 +36112,11 @@
         if (window.pirateHourlyData && document.getElementById('specs-tab').classList.contains('active')) renderAnalytics();
         if (reportingMap) reportingMap.invalidateSize();
     });
+    if (window.visualViewport && typeof window.visualViewport.addEventListener === 'function') {
+        window.visualViewport.addEventListener('resize', function() {
+            if (reportingMap) reportingMap.invalidateSize({ pan: false, animate: false });
+        });
+    }
 
     function scrollToPrivacyContact() {
         if (window.SKYMONITOR_INFO_KIND !== 'privacy' || window.location.hash !== '#contact') return;
@@ -34628,7 +36238,7 @@
                     syncPushLocation();
                     showSkyMonitorWelcomeIfNeeded();
                     checkForGitHubRelease();
-                });
+                }).catch(function() {});
                 else window._dismissLaunch();
             }
         }
@@ -34678,6 +36288,7 @@
                 }
             }, 80);
             window._radarRefreshTimer = setInterval(function() {
+                spinSkyMonitorRefreshIcon('reporting-map-refresh-icon');
                 loadReportingMapData();
                 if (!historicalRadarState.active &&
                     reportingRadarLayerMode !== 'single') {
