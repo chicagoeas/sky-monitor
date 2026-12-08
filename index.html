@@ -20468,9 +20468,12 @@
         const panel = document.getElementById('outlook-discussion-panel');
         const d = spcWpcOutlookDiscussion;
         if (!panel || !d) return;
-        document.getElementById('outlook-discussion-title').textContent = d.title;
-        document.getElementById('outlook-discussion-text').textContent =
-            reflowSpcWpcOutlookDiscussion(d.text) || 'The official discussion text is unavailable right now.';
+        const titleEl = document.getElementById('outlook-discussion-title');
+        const textEl = document.getElementById('outlook-discussion-text');
+        const bodyText = reflowSpcWpcOutlookDiscussion(d.text) || 'The official discussion text is unavailable right now.';
+        // Only touch the DOM when something changed, so a refresh keeps the scroll position.
+        if (titleEl.textContent !== d.title) titleEl.textContent = d.title;
+        if (textEl.textContent !== bodyText) textEl.textContent = bodyText;
         panel.classList.add('is-open');
         document.getElementById('outlook-bar').classList.add('has-panel');
         syncSpcWpcOutlookBarHeight();
@@ -20580,7 +20583,13 @@
         const generation = ++spcWpcOutlookGeneration;
         const parts = spcWpcOutlookProduct.split(':');
         const center = parts[0], type = parts[1], day = spcWpcOutlookDay;
-        setSpcWpcOutlookStatus('Loading\u2026', null);
+        // A background refresh of the day/product already on screen must not
+        // close the discussion the user is reading; only a new view resets it.
+        const refreshingSameView = function() {
+            return !!spcWpcOutlookDiscussion &&
+                spcWpcOutlookDiscussionKey === spcWpcOutlookProduct + '|' + spcWpcOutlookDay;
+        };
+        if (!refreshingSameView()) setSpcWpcOutlookStatus('Loading\u2026', null);
         try {
             const fetchType = async function(t) {
                 const url = WEATHER_WORKER_URL + '/api/weather/outlook?center=' + center +
@@ -20600,14 +20609,14 @@
             const drawn = renderSpcWpcOutlook(data, center, type, day, results[1]);
             if (drawn) setSpcWpcOutlookStatus('', null);
             else setSpcWpcOutlookStatus('No risk areas', {
-                title: (center === 'wpc' ? 'WPC' : 'SPC') + ' Day ' + day + ' \u2013 ' +
-                    (SPC_WPC_OUTLOOK_LABELS[center + ':' + type] || 'Outlook') + ' discussion',
+                title: (center === 'wpc' ? 'WPC' : 'SPC') + ' Day ' + day + ' Discussion',
                 text: cleanSpcWpcOutlookDiscussion(data && data.discussionText, day)
             });
         } catch (error) {
             if (generation !== spcWpcOutlookGeneration) return;
             console.warn('[SkyMonitor] SPC/WPC outlook failed:', error);
-            setSpcWpcOutlookStatus('Unavailable', null);
+            // Keep the discussion already shown if only a refresh failed.
+            if (!refreshingSameView()) setSpcWpcOutlookStatus('Unavailable', null);
         }
         if (generation === spcWpcOutlookGeneration && spcWpcOutlookVisible) {
             spcWpcOutlookRefreshTimer = setTimeout(loadSpcWpcOutlookOnMap, SPC_WPC_OUTLOOK_REFRESH_MS);
@@ -20651,7 +20660,7 @@
             if (!isCig) drawn++;
             const riskLabel = (center === 'wpc' && wpcOutlookRiskLabel(props)) ||
                 props.LABEL2 || props.LABEL || productName;
-            const title = provider + ' Day ' + day + ' \u2013 ' + riskLabel;
+            const title = riskLabel;
             const entry = {
                 source: 'spc-wpc-outlooks',
                 isPolygon: true,
@@ -20659,8 +20668,7 @@
                 color: stroke,
                 popupKey: 'outlook:' + center + ':' + type + ':' + day + ':' + index,
                 title: escapeHtml(title),
-                meta: escapeHtml(provider + ' \u00B7 ' + productName +
-                    (props.EXPIRE_ISO ? ' \u00B7 until ' + formatReportTime(props.EXPIRE_ISO) : '')),
+                meta: escapeHtml(provider + ' \u00B7 Day ' + day),
                 detail: reportingPopupDetailRows([
                     ['Issued', formatReportTime(props.ISSUE_ISO)],
                     ['Valid', formatReportTime(props.VALID_ISO)],
