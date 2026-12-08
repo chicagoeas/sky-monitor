@@ -2121,6 +2121,91 @@
         html.radar-route #historical-radar-controls.is-visible {
             display: block;
         }
+        #outlook-bar {
+            display: none;
+            position: absolute;
+            left: 50%;
+            bottom: calc(14px + env(safe-area-inset-bottom));
+            z-index: 1900;
+            width: min(430px, calc(100% - 28px));
+            transform: translateX(-50%);
+            box-sizing: border-box;
+            padding: 6px 8px;
+            border: 1px solid rgba(129, 212, 250, 0.34);
+            border-radius: 13px;
+            background: rgba(3, 15, 25, 0.92);
+            box-shadow: 0 8px 26px rgba(0,0,0,0.42);
+            backdrop-filter: blur(12px);
+            align-items: center;
+            gap: 6px;
+            pointer-events: auto;
+        }
+        /* Only the fullscreen radar view shows the outlook bar. */
+        html.radar-route.outlook-bar-on #outlook-bar { display: flex; }
+        html.radar-route #outlook-bar { bottom: calc(48px + env(safe-area-inset-bottom)); }
+        /* The radar box sits above the outlook bar, rising as the bar grows. */
+        html.radar-route.outlook-bar-on #historical-radar-controls {
+            bottom: calc(48px + var(--outlook-bar-h, 46px) + 8px + env(safe-area-inset-bottom)) !important;
+        }
+        #outlook-product-select {
+            flex: 1 1 auto; min-width: 0;
+            background: #0f2a45; color: #e3f2fd;
+            border: 1px solid rgba(129,212,250,0.45); border-radius: 8px;
+            padding: 6px 8px; font-size: 0.82em; font-weight: 600;
+        }
+        #outlook-day-tabs { display: flex; gap: 2px; flex: 0 0 auto; }
+        #outlook-day-tabs button {
+            border: 0; background: transparent; color: #cfe3f5;
+            font-size: 0.78em; font-weight: 700; padding: 6px 9px;
+            border-radius: 999px; cursor: pointer;
+        }
+        #outlook-day-tabs button.is-active { background: #2563eb; color: #fff; }
+        #outlook-day-tabs button:disabled { opacity: 0.35; cursor: default; }
+        #outlook-bar-status { font-size: 0.7em; color: #8aa0b5; flex: 0 0 auto; }
+        #outlook-bar-status:empty { display: none; }
+        #outlook-bar.has-status-link, #outlook-bar.has-panel { flex-wrap: wrap; }
+        #outlook-bar.has-status-link #outlook-bar-status {
+            flex: 1 1 100%; text-align: center; padding: 1px 0 2px;
+        }
+        #outlook-bar-discussion-btn {
+            border: 0; background: transparent; padding: 0; margin: 0;
+            font: inherit; font-weight: 700; color: #81d4fa;
+            text-decoration: underline; cursor: pointer;
+        }
+        #outlook-discussion-panel {
+            display: none;
+            /* Opens inside the bar, under the day buttons. */
+            flex: 1 1 100%;
+            min-width: 0;
+            max-height: min(38vh, 320px);
+            box-sizing: border-box;
+            flex-direction: column;
+            border: 1px solid rgba(129, 212, 250, 0.34);
+            border-radius: 10px;
+            background: #030f19;
+            pointer-events: auto;
+        }
+        #outlook-discussion-panel.is-open { display: flex; }
+        #outlook-discussion-panel .outlook-discussion-head {
+            display: flex; align-items: center; justify-content: space-between; gap: 8px;
+            padding: 8px 10px 6px 12px; flex: 0 0 auto;
+            border-bottom: 1px solid rgba(129, 212, 250, 0.2);
+            color: #e3f2fd; font-size: 0.8em; font-weight: 700;
+        }
+        #outlook-discussion-panel .outlook-discussion-head button {
+            border: 0; background: transparent; color: #cfe3f5;
+            font-size: 1.4em; line-height: 1; padding: 0 4px; cursor: pointer;
+        }
+        #outlook-discussion-text {
+            flex: 1 1 auto; overflow-y: auto; -webkit-overflow-scrolling: touch;
+            padding: 10px 12px 12px;
+            color: #d6e4f0; font-size: 0.78em; line-height: 1.5;
+            white-space: pre-wrap; overflow-wrap: anywhere;
+        }
+        @media (max-width: 600px) {
+            #outlook-bar { width: calc(100% - 20px); }
+            #outlook-day-tabs button { padding: 5px 7px; }
+        }
         #historical-radar-controls .historical-radar-heading {
             display: flex;
             align-items: center;
@@ -3897,6 +3982,29 @@
                 </div>
                 <div id="historical-radar-status" role="status" aria-live="polite"></div>
             </div>
+            <div id="outlook-bar" aria-label="SPC/WPC outlook selector">
+                <select id="outlook-product-select" onchange="setSpcWpcOutlookProduct(this.value)" aria-label="Outlook product">
+                    <optgroup label="SPC">
+                        <option value="spc:cat">Categorical</option>
+                        <option value="spc:torn">Tornado</option>
+                        <option value="spc:wind">Wind</option>
+                        <option value="spc:hail">Hail</option>
+                        <option value="spc:prob">Severe Probability</option>
+                    </optgroup>
+                    <optgroup label="WPC">
+                        <option value="wpc:ero">Excessive Rainfall</option>
+                    </optgroup>
+                </select>
+                <div id="outlook-day-tabs" role="tablist" aria-label="Outlook day"></div>
+                <span id="outlook-bar-status" role="status" aria-live="polite"></span>
+                <div id="outlook-discussion-panel" role="region" aria-labelledby="outlook-discussion-title">
+                    <div class="outlook-discussion-head">
+                        <span id="outlook-discussion-title"></span>
+                        <button type="button" aria-label="Close discussion" onclick="closeSpcWpcOutlookDiscussion()">&times;</button>
+                    </div>
+                    <div id="outlook-discussion-text"></div>
+                </div>
+            </div>
             <div id="historical-radar-picker" role="dialog" aria-modal="true" aria-labelledby="historical-radar-picker-title"
                 onclick="if(event.target===this) closeHistoricalRadarPicker()">
                 <div class="historical-radar-picker-card">
@@ -3975,6 +4083,10 @@
                  <div id="spc-wpc-md-row" style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
                      <span style="font-size:0.82em; color:#ccc;">&#127785;&#65039; SPC/WPC MD/MPDs <span id="spc-wpc-md-us-only" style="display:none; color:#8aa0b5; font-size:0.9em;">(U.S. only)</span></span>
                     <label class="ios-toggle"><input type="checkbox" id="spc-wpc-md-toggle-cb" onchange="toggleSpcWpcMds()"><span class="ios-toggle-track"></span></label>
+                </div>
+                <div id="spc-wpc-outlook-row" style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+                    <span style="font-size:0.82em; color:#ccc;">&#127783;&#65039; SPC/WPC Outlooks</span>
+                    <label class="ios-toggle"><input type="checkbox" id="spc-wpc-outlook-toggle-cb" onchange="toggleSpcWpcOutlooks()"><span class="ios-toggle-track"></span></label>
                 </div>
                 <div style="border-top:1px solid rgba(255,255,255,0.08); margin:4px 0 10px;"></div>
                  <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
@@ -18404,6 +18516,11 @@
                 !historicalRadarState.active &&
                 reportingMap.hasLayer(spcWpcMdsLayer);
         }
+        if (source === 'spc-wpc-outlooks') {
+            return !!spcWpcOutlookLayer && spcWpcOutlookVisible &&
+                !historicalRadarState.active &&
+                reportingMap.hasLayer(spcWpcOutlookLayer);
+        }
         if (source === 'skymonitor-reports') return !!userReportLayer && reportingMap.hasLayer(userReportLayer);
         return true;
     }
@@ -18414,7 +18531,8 @@
             'nws': true,
             'environment-canada': true,
             'custom-skymonitor': true,
-            'spc-wpc-discussions': true
+            'spc-wpc-discussions': true,
+            'spc-wpc-outlooks': true
         };
         const clickedAlerts = reportingPopupEntries.filter(function(entry) {
             if (!entry || !entry.isPolygon || !alertSources[entry.source] ||
@@ -19785,6 +19903,10 @@
             {
                 layer: spcWpcMdsLayer,
                 visible: spcWpcMdsVisible && !historicalRadarState.active
+            },
+            {
+                layer: spcWpcOutlookLayer,
+                visible: spcWpcOutlookVisible && !historicalRadarState.active
             }
         ].forEach(function(item) {
             if (!item.layer) return;
@@ -20162,6 +20284,386 @@
         if (lsrVisible && lsrLayer.getLayers && !lsrLayer.getLayers().length) {
             loadReportingMapData();
         }
+    }
+
+    // ---- SPC/WPC Outlooks overlay ----
+    let spcWpcOutlookLayer = null;
+    let spcWpcOutlookVisible = localStorage.getItem('report_spc_wpc_outlooks_on') === '1';
+    let spcWpcOutlookDay = Math.max(1, Math.min(8,
+        parseInt(localStorage.getItem('report_spc_wpc_outlook_day') || '1', 10) || 1));
+    let spcWpcOutlookProduct = (localStorage.getItem('report_spc_wpc_outlook_product') || 'spc:cat')
+        .replace(':cig', ':');
+    let spcWpcOutlookGeneration = 0;
+    let spcWpcOutlookRefreshTimer = null;
+    const SPC_WPC_OUTLOOK_REFRESH_MS = 10 * 60 * 1000;
+    const SPC_WPC_OUTLOOK_LABELS = {
+        'spc:cat': 'Categorical', 'spc:torn': 'Tornado', 'spc:wind': 'Wind', 'spc:hail': 'Hail',
+        'spc:prob': 'Severe Probability', 'wpc:ero': 'Excessive Rainfall'
+    };
+
+    // Which products each outlook day offers. Tornado, Wind and Hail (and
+    // their CIG intensity layers) exist only for SPC Days 1-2.
+    function spcWpcOutlookProductAvailable(product, day) {
+        switch (product) {
+            case 'spc:cat': return day <= 3;
+            case 'spc:torn': case 'spc:wind': case 'spc:hail':
+                return day <= 2;
+            case 'spc:prob': return day >= 3;
+            case 'wpc:ero': return day <= 5;
+        }
+        return false;
+    }
+
+    function spcWpcOutlookFallbackProduct(product, day) {
+        if (spcWpcOutlookProductAvailable(product, day)) return product;
+        if (product === 'wpc:ero') return day <= 5 ? 'wpc:ero' : 'spc:prob';
+        return day <= 3 ? 'spc:cat' : 'spc:prob';
+    }
+
+    function spcWpcOutlookDayLabel(day) {
+        if (day === 1) return 'Today';
+        if (day === 2) return 'Tomorrow';
+        return 'Day ' + day;
+    }
+
+    function spcWpcOutlookDayRange(product) {
+        switch (product) {
+            case 'spc:cat': return [1, 3];
+            case 'spc:torn': case 'spc:wind': case 'spc:hail': return [1, 2];
+            case 'spc:prob': return [3, 8];
+            case 'wpc:ero': return [1, 5];
+        }
+        return [1, 1];
+    }
+
+    // Keep only the selected day's discussion: start after its "Valid ..."
+    // line and stop before the next day's heading, "&&" or "$$".
+    // A day heading is a line holding nothing but "Day 3" or "Day 4 and Day 5";
+    // sentences that merely wrap onto a line starting "day 3/Wednesday..." or
+    // "Day 4 ERO outlook" belong to the discussion and must not end it.
+    function cleanSpcWpcOutlookDiscussion(text, day) {
+        let t = String(text || '').replace(/\r\n?/g, '\n');
+        // WPC ends its page with "Day N threat area: www.wpc..." link lines.
+        t = t.replace(/^[ \t]*Day[ \t]+\d+[ \t]+threat area:.*$/gim, '');
+        if (!t.trim()) return '';
+        const headingRe = /^[ \t]*Day[ \t]+(\d+)(?:[ \t]+and[ \t]+Day[ \t]+(\d+))?[ \t]*$/gm;
+        const headings = [];
+        let h;
+        while ((h = headingRe.exec(t))) {
+            const first = parseInt(h[1], 10);
+            headings.push({ index: h.index, end: h.index + h[0].length,
+                first: first, last: h[2] ? parseInt(h[2], 10) : first });
+        }
+        for (let i = 0; i < headings.length; i++) {
+            if (day >= headings[i].first && day <= headings[i].last) {
+                t = t.slice(headings[i].end, i + 1 < headings.length ? headings[i + 1].index : t.length);
+                break;
+            }
+        }
+        const validMatch = /^[ \t]*Valid\b.*$/im.exec(t);
+        if (validMatch) {
+            let start = validMatch.index + validMatch[0].length;
+            // A wrapped "Valid" line continues until the first blank line.
+            const blank = /\n[ \t]*\n/.exec(t.slice(start));
+            const next = t.slice(start).search(/\n[ \t]*\.\.\./);
+            if (blank && (next === -1 || blank.index <= next)) start += blank.index;
+            else if (next !== -1) start += next;
+            t = t.slice(start);
+        }
+        const ends = [/&&/, /\$\$/]
+            .map(function(re) { const m = re.exec(t); return m ? m.index : -1; })
+            .filter(function(i) { return i >= 0; });
+        if (ends.length) t = t.slice(0, Math.min.apply(null, ends));
+        t = t.replace(/(\n[ \t]*\.\.[^\n]*\.\.[^\n]*)+\s*$/, '');
+        return t.trim();
+    }
+
+    // WPC areas read "Marginal Risk", "Slight Risk" and so on.
+    function wpcOutlookRiskLabel(props) {
+        const text = String((props && (props.LABEL || props.LABEL2)) || '').toUpperCase();
+        if (text.includes('HIGH')) return 'High Risk';
+        if (text.includes('MODERATE')) return 'Moderate Risk';
+        if (text.includes('SLIGHT')) return 'Slight Risk';
+        if (text.includes('MARGINAL')) return 'Marginal Risk';
+        return '';
+    }
+
+    // An outlook area whose valid period is already over belongs to an old
+    // issuance and must not be drawn as the current outlook.
+    function spcWpcOutlookFeatureCurrent(feature) {
+        const expires = Date.parse((feature && feature.properties && feature.properties.EXPIRE_ISO) || '');
+        return !(expires && expires < Date.now());
+    }
+
+    // The outlook bar's status. With no risk areas there is nothing on the
+    // map to tap, so the bar itself links to the day's discussion.
+    let spcWpcOutlookDiscussion = null;
+    function setSpcWpcOutlookStatus(text, discussion) {
+        const status = document.getElementById('outlook-bar-status');
+        spcWpcOutlookDiscussion = discussion || null;
+        if (!discussion) closeSpcWpcOutlookDiscussion();
+        if (!status) return;
+        const bar = document.getElementById('outlook-bar');
+        if (bar) bar.classList.toggle('has-status-link', !!discussion);
+        if (discussion) {
+            // Tapping "No risk areas" reopens the discussion after the x closed it.
+            status.innerHTML = '<button type="button" id="outlook-bar-discussion-btn"'
+                + ' aria-controls="outlook-discussion-panel" onclick="openSpcWpcOutlookDiscussion()">'
+                + escapeHtml(text) + '</button>';
+            // Opens by itself for each new day/product, but a background
+            // refresh does not reopen it after the user closed it.
+            const key = spcWpcOutlookProduct + '|' + spcWpcOutlookDay;
+            const panel = document.getElementById('outlook-discussion-panel');
+            if (key !== spcWpcOutlookDiscussionKey || (panel && panel.classList.contains('is-open'))) {
+                openSpcWpcOutlookDiscussion();
+            }
+            spcWpcOutlookDiscussionKey = key;
+        } else {
+            status.textContent = text || '';
+            if (text !== 'Loading\u2026') spcWpcOutlookDiscussionKey = null;
+        }
+        syncSpcWpcOutlookBarHeight();
+    }
+    let spcWpcOutlookDiscussionKey = null;
+    // Publishes the bar's height so the radar box can stay above it.
+    function syncSpcWpcOutlookBarHeight() {
+        const bar = document.getElementById('outlook-bar');
+        if (!bar) return;
+        const h = bar.offsetHeight;
+        if (h) document.documentElement.style.setProperty('--outlook-bar-h', h + 'px');
+    }
+    (function() {
+        const start = function() {
+            const bar = document.getElementById('outlook-bar');
+            if (bar && window.ResizeObserver) new ResizeObserver(syncSpcWpcOutlookBarHeight).observe(bar);
+        };
+        if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start);
+        else start();
+    })();
+    // NOAA hard-wraps its text at ~70 columns, which breaks up badly in a
+    // narrow panel. Rejoin each paragraph, keeping "...HEADING..." lines.
+    function reflowSpcWpcOutlookDiscussion(text) {
+        return String(text || '').split(/\n[ \t]*\n/).map(function(paragraph) {
+            let out = '', afterHeading = false;
+            paragraph.split('\n').forEach(function(raw) {
+                const line = raw.trim();
+                if (!line) return;
+                const heading = /^\.\.\..*\.\.\.+$/.test(line);
+                out += (!out ? '' : (heading || afterHeading ? '\n' : ' ')) + line;
+                afterHeading = heading;
+            });
+            return out;
+        }).filter(Boolean).join('\n\n');
+    }
+    function openSpcWpcOutlookDiscussion() {
+        const panel = document.getElementById('outlook-discussion-panel');
+        const d = spcWpcOutlookDiscussion;
+        if (!panel || !d) return;
+        document.getElementById('outlook-discussion-title').textContent = d.title;
+        document.getElementById('outlook-discussion-text').textContent =
+            reflowSpcWpcOutlookDiscussion(d.text) || 'The official discussion text is unavailable right now.';
+        panel.classList.add('is-open');
+        document.getElementById('outlook-bar').classList.add('has-panel');
+        syncSpcWpcOutlookBarHeight();
+    }
+    function closeSpcWpcOutlookDiscussion() {
+        const panel = document.getElementById('outlook-discussion-panel');
+        if (panel) panel.classList.remove('is-open');
+        const bar = document.getElementById('outlook-bar');
+        if (bar) bar.classList.remove('has-panel');
+        syncSpcWpcOutlookBarHeight();
+    }
+    function toggleSpcWpcOutlookDiscussion() {
+        const panel = document.getElementById('outlook-discussion-panel');
+        if (panel && panel.classList.contains('is-open')) closeSpcWpcOutlookDiscussion();
+        else openSpcWpcOutlookDiscussion();
+    }
+
+    function syncSpcWpcOutlookControls() {
+        spcWpcOutlookProduct = spcWpcOutlookFallbackProduct(spcWpcOutlookProduct, spcWpcOutlookDay);
+        const cb = document.getElementById('spc-wpc-outlook-toggle-cb');
+        if (cb) cb.checked = spcWpcOutlookVisible;
+        const dayRow = document.getElementById('spc-wpc-outlook-day-row');
+        if (dayRow) dayRow.style.display = spcWpcOutlookVisible ? 'flex' : 'none';
+        const daySelect = document.getElementById('spc-wpc-outlook-day-select');
+        if (daySelect) daySelect.value = String(spcWpcOutlookDay);
+        document.documentElement.classList.toggle('outlook-bar-on',
+            spcWpcOutlookVisible && !historicalRadarState.active);
+        const select = document.getElementById('outlook-product-select');
+        if (select) {
+            Array.prototype.forEach.call(select.options, function(option) {
+                // Every option stays listed; picking one moves to its closest day.
+                option.disabled = false;
+                option.hidden = false;
+            });
+            select.value = spcWpcOutlookProduct;
+        }
+        const tabs = document.getElementById('outlook-day-tabs');
+        if (tabs) {
+            const range = spcWpcOutlookDayRange(spcWpcOutlookProduct);
+            let html = '';
+            for (let d = range[0]; d <= range[1]; d++) {
+                html += '<button type="button" role="tab" aria-selected="' + (d === spcWpcOutlookDay) + '"'
+                    + ' class="' + (d === spcWpcOutlookDay ? 'is-active' : '') + '"'
+                    + ' title="Day ' + d + '" onclick="setSpcWpcOutlookDay(' + d + ')">'
+                    + escapeHtml(spcWpcOutlookDayLabel(d)) + '</button>';
+            }
+            tabs.innerHTML = html;
+        }
+    }
+
+    function toggleSpcWpcOutlooks() {
+        const cb = document.getElementById('spc-wpc-outlook-toggle-cb');
+        spcWpcOutlookVisible = cb ? cb.checked : !spcWpcOutlookVisible;
+        localStorage.setItem('report_spc_wpc_outlooks_on', spcWpcOutlookVisible ? '1' : '0');
+        syncSpcWpcOutlookControls();
+        if (!spcWpcOutlookVisible) {
+            spcWpcOutlookGeneration++;
+            clearTimeout(spcWpcOutlookRefreshTimer);
+            if (spcWpcOutlookLayer) spcWpcOutlookLayer.clearLayers();
+            setSpcWpcOutlookStatus('', null);
+            removeReportingPopupEntries('spc-wpc-outlooks');
+            syncReportingMapLayers();
+            return;
+        }
+        syncReportingMapLayers();
+        loadSpcWpcOutlookOnMap();
+    }
+
+    function setSpcWpcOutlookDay(value) {
+        const day = Math.max(1, Math.min(8, parseInt(value, 10) || 1));
+        spcWpcOutlookDay = day;
+        // WPC only issues Days 1-5; past that, switch to SPC.
+        spcWpcOutlookProduct = spcWpcOutlookFallbackProduct(spcWpcOutlookProduct, day);
+        localStorage.setItem('report_spc_wpc_outlook_day', String(day));
+        localStorage.setItem('report_spc_wpc_outlook_product', spcWpcOutlookProduct);
+        syncSpcWpcOutlookControls();
+        if (spcWpcOutlookVisible) loadSpcWpcOutlookOnMap();
+    }
+
+    function setSpcWpcOutlookProduct(value) {
+        if (!SPC_WPC_OUTLOOK_LABELS[value]) return;
+        spcWpcOutlookProduct = value;
+        if (!spcWpcOutlookProductAvailable(value, spcWpcOutlookDay)) {
+            const range = spcWpcOutlookDayRange(value);
+            spcWpcOutlookDay = Math.max(range[0], Math.min(range[1], spcWpcOutlookDay));
+        }
+        localStorage.setItem('report_spc_wpc_outlook_product', value);
+        localStorage.setItem('report_spc_wpc_outlook_day', String(spcWpcOutlookDay));
+        syncSpcWpcOutlookControls();
+        if (spcWpcOutlookVisible) loadSpcWpcOutlookOnMap();
+    }
+
+    function spcWpcOutlookFormatTime(value) {
+        if (!value) return '';
+        const d = new Date(value);
+        if (isNaN(d.getTime())) return String(value);
+        return d.toLocaleString(undefined, {
+            weekday: 'short', month: 'short', day: 'numeric',
+            hour: 'numeric', minute: '2-digit', timeZoneName: 'short'
+        });
+    }
+
+    async function loadSpcWpcOutlookOnMap() {
+        clearTimeout(spcWpcOutlookRefreshTimer);
+        if (!spcWpcOutlookVisible || !reportingMap || !spcWpcOutlookLayer ||
+            historicalRadarState.active || !window.L) return;
+        const generation = ++spcWpcOutlookGeneration;
+        const parts = spcWpcOutlookProduct.split(':');
+        const center = parts[0], type = parts[1], day = spcWpcOutlookDay;
+        setSpcWpcOutlookStatus('Loading\u2026', null);
+        try {
+            const fetchType = async function(t) {
+                const url = WEATHER_WORKER_URL + '/api/weather/outlook?center=' + center +
+                    '&day=' + day + '&type=' + t;
+                const response = await _weatherFetchRetry(url, { cache: 'no-store' });
+                if (!response.ok) throw new Error('Outlook ' + response.status);
+                return response.json();
+            };
+            // CIG intensity areas are drawn together with their base product.
+            const hasCig = center === 'spc' && (/^(torn|wind|hail)$/.test(type) || (type === 'prob' && day === 3));
+            const results = await Promise.all([
+                fetchType(type),
+                hasCig ? fetchType('cig' + type).catch(function() { return null; }) : Promise.resolve(null)
+            ]);
+            const data = results[0];
+            if (generation !== spcWpcOutlookGeneration || !spcWpcOutlookVisible) return;
+            const drawn = renderSpcWpcOutlook(data, center, type, day, results[1]);
+            if (drawn) setSpcWpcOutlookStatus('', null);
+            else setSpcWpcOutlookStatus('No risk areas', {
+                title: (center === 'wpc' ? 'WPC' : 'SPC') + ' Day ' + day + ' \u2013 ' +
+                    (SPC_WPC_OUTLOOK_LABELS[center + ':' + type] || 'Outlook') + ' discussion',
+                text: cleanSpcWpcOutlookDiscussion(data && data.discussionText, day)
+            });
+        } catch (error) {
+            if (generation !== spcWpcOutlookGeneration) return;
+            console.warn('[SkyMonitor] SPC/WPC outlook failed:', error);
+            setSpcWpcOutlookStatus('Unavailable', null);
+        }
+        if (generation === spcWpcOutlookGeneration && spcWpcOutlookVisible) {
+            spcWpcOutlookRefreshTimer = setTimeout(loadSpcWpcOutlookOnMap, SPC_WPC_OUTLOOK_REFRESH_MS);
+        }
+    }
+
+    function renderSpcWpcOutlook(data, center, type, day, cigData) {
+        const L_ref = window.L;
+        spcWpcOutlookLayer.clearLayers();
+        removeReportingPopupEntries('spc-wpc-outlooks');
+        const provider = center === 'wpc' ? 'WPC' : 'SPC';
+        const productName = SPC_WPC_OUTLOOK_LABELS[center + ':' + type] || 'Outlook';
+        const discussionText = cleanSpcWpcOutlookDiscussion(data && data.discussionText, day);
+        const allFeatures = (data && data.features || []).filter(spcWpcOutlookFeatureCurrent)
+            .map(function(f) { return { f: f, cig: false }; })
+            .concat((cigData && cigData.features || []).filter(spcWpcOutlookFeatureCurrent)
+                .map(function(f) { return { f: f, cig: true }; }));
+        let drawn = 0;
+        allFeatures.forEach(function(item, index) {
+            const feature = item.f;
+            const isCig = item.cig;
+            const props = feature.properties || {};
+            const stroke = props.stroke || '#4fc3f7';
+            const fill = props.fill || stroke;
+            const layer = L_ref.geoJSON(feature, {
+                pane: 'spc-wpc-outlooks',
+                style: function() {
+                    return {
+                        pane: 'spc-wpc-outlooks',
+                        color: stroke,
+                        weight: isCig ? 2.4 : 1.8,
+                        opacity: 0.95,
+                        dashArray: isCig ? '6 4' : null,
+                        fillColor: fill,
+                        fillOpacity: isCig ? 0.12 : 0.28
+                    };
+                }
+            });
+            if (!layer.getLayers().length) return;
+            layer.addTo(spcWpcOutlookLayer);
+            if (!isCig) drawn++;
+            const riskLabel = (center === 'wpc' && wpcOutlookRiskLabel(props)) ||
+                props.LABEL2 || props.LABEL || productName;
+            const title = provider + ' Day ' + day + ' \u2013 ' + riskLabel;
+            const entry = {
+                source: 'spc-wpc-outlooks',
+                isPolygon: true,
+                popupNoun: 'outlook',
+                color: stroke,
+                popupKey: 'outlook:' + center + ':' + type + ':' + day + ':' + index,
+                title: escapeHtml(title),
+                meta: escapeHtml(provider + ' \u00B7 ' + productName +
+                    (props.EXPIRE_ISO ? ' \u00B7 until ' + formatReportTime(props.EXPIRE_ISO) : '')),
+                detail: reportingPopupDetailRows([
+                    ['Issued', formatReportTime(props.ISSUE_ISO)],
+                    ['Valid', formatReportTime(props.VALID_ISO)],
+                    ['Expires', formatReportTime(props.EXPIRE_ISO)],
+                    ['Discussion text', discussionText ||
+                        'The official discussion text is unavailable right now.']
+                ])
+            };
+            registerReportingPopup(layer, entry);
+        });
+        syncReportingMapLayers();
+        return drawn;
     }
 
     function toggleSpcWpcMds() {
@@ -24707,13 +25209,13 @@
 
     function clearReportingMapDataLayers() {
         spcWpcMdsLoadGeneration++;
-        [alertPolygonLayer, customSkyAlertLayer, spcWpcMdsLayer, lsrLayer].forEach(function(layer) {
+        [alertPolygonLayer, customSkyAlertLayer, spcWpcMdsLayer, spcWpcOutlookLayer, lsrLayer].forEach(function(layer) {
             if (layer && layer.clearLayers) layer.clearLayers();
         });
         if (userReportLayer && userReportLayer.clearLayers) userReportLayer.clearLayers();
         [
             'nws', 'environment-canada', 'custom-skymonitor',
-            'spc-wpc-discussions', 'iem-lsr', 'skymonitor-reports'
+            'spc-wpc-discussions', 'spc-wpc-outlooks', 'iem-lsr', 'skymonitor-reports'
         ]
             .forEach(removeReportingPopupEntries);
         customSkyDeepLinkEntry = null;
@@ -28011,6 +28513,8 @@
         customAlertPane.style.zIndex = 450;
         const spcWpcMdsPane = reportingMap.createPane('spc-wpc-discussions');
         spcWpcMdsPane.style.zIndex = 485;
+        const spcWpcOutlookPane = reportingMap.createPane('spc-wpc-outlooks');
+        spcWpcOutlookPane.style.zIndex = 300;
         // Keep Local Storm Reports above alert polygons and draw dense report
         // dots on Canvas to avoid maintaining a separate SVG node per report.
         const lsrReportPane = reportingMap.createPane('lsr-reports');
@@ -28068,6 +28572,7 @@
             : null;
         customSkyAlertLayer = L_ref.layerGroup();
         spcWpcMdsLayer = L_ref.layerGroup();
+        spcWpcOutlookLayer = L_ref.layerGroup();
         lsrLayer = L_ref.layerGroup().addTo(reportingMap);
 
         // Restore saved toggle state — sync iOS toggle checkboxes
@@ -28099,6 +28604,8 @@
         const _spcWpcMdsCb = document.getElementById('spc-wpc-md-toggle-cb');
         if (_spcWpcMdsCb) _spcWpcMdsCb.checked = spcWpcMdsVisible;
         updateSpcWpcMdsSettingVisibility();
+        syncSpcWpcOutlookControls();
+        if (spcWpcOutlookVisible) loadSpcWpcOutlookOnMap();
         const _settingsPanel = document.getElementById('map-settings-panel');
         if (_settingsPanel && localStorage.getItem('report_map_settings_open') === '1') {
             _settingsPanel.style.display = 'block';
@@ -29219,6 +29726,10 @@
         ensureReportPinMarker();
         if (spcWpcMdsVisible) {
             loadSpcWpcMdsOnMap();
+        }
+        if (spcWpcOutlookVisible) {
+            syncSpcWpcOutlookControls();
+            loadSpcWpcOutlookOnMap();
         }
     }
 
