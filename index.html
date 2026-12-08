@@ -3948,11 +3948,7 @@
                         <option value="spc:torn">Tornado</option>
                         <option value="spc:wind">Wind</option>
                         <option value="spc:hail">Hail</option>
-                        <option value="spc:cigtorn">Tornado Intensity (CIG)</option>
-                        <option value="spc:cigwind">Wind Intensity (CIG)</option>
-                        <option value="spc:cighail">Hail Intensity (CIG)</option>
                         <option value="spc:prob">Severe Probability</option>
-                        <option value="spc:cigprob">Severe Intensity (CIG)</option>
                     </optgroup>
                     <optgroup label="WPC">
                         <option value="wpc:ero">Excessive Rainfall</option>
@@ -4041,17 +4037,8 @@
                     <label class="ios-toggle"><input type="checkbox" id="spc-wpc-md-toggle-cb" onchange="toggleSpcWpcMds()"><span class="ios-toggle-track"></span></label>
                 </div>
                 <div id="spc-wpc-outlook-row" style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
-                    <span style="font-size:0.82em; color:#ccc;">&#127783;&#65039; SPC/WPC Outlooks <span style="color:#8aa0b5; font-size:0.9em;">(U.S. only)</span></span>
+                    <span style="font-size:0.82em; color:#ccc;">&#127783;&#65039; SPC/WPC Outlooks</span>
                     <label class="ios-toggle"><input type="checkbox" id="spc-wpc-outlook-toggle-cb" onchange="toggleSpcWpcOutlooks()"><span class="ios-toggle-track"></span></label>
-                </div>
-                <div id="spc-wpc-outlook-day-row" style="display:none; justify-content:space-between; align-items:center; margin:-4px 0 10px 18px;">
-                    <span style="font-size:0.76em; color:#9fb0c2;">Outlook day</span>
-                    <select id="spc-wpc-outlook-day-select" onchange="setSpcWpcOutlookDay(this.value)" aria-label="Outlook day"
-                        style="background:#0d2235; color:#e3f2fd; border:1px solid rgba(129,212,250,0.34); border-radius:7px; padding:3px 6px; font-size:0.76em;">
-                        <option value="1">Day 1</option><option value="2">Day 2</option><option value="3">Day 3</option>
-                        <option value="4">Day 4</option><option value="5">Day 5</option><option value="6">Day 6</option>
-                        <option value="7">Day 7</option><option value="8">Day 8</option>
-                    </select>
                 </div>
                 <div style="border-top:1px solid rgba(255,255,255,0.08); margin:4px 0 10px;"></div>
                  <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
@@ -20256,15 +20243,14 @@
     let spcWpcOutlookVisible = localStorage.getItem('report_spc_wpc_outlooks_on') === '1';
     let spcWpcOutlookDay = Math.max(1, Math.min(8,
         parseInt(localStorage.getItem('report_spc_wpc_outlook_day') || '1', 10) || 1));
-    let spcWpcOutlookProduct = localStorage.getItem('report_spc_wpc_outlook_product') || 'spc:cat';
+    let spcWpcOutlookProduct = (localStorage.getItem('report_spc_wpc_outlook_product') || 'spc:cat')
+        .replace(':cig', ':');
     let spcWpcOutlookGeneration = 0;
     let spcWpcOutlookRefreshTimer = null;
     const SPC_WPC_OUTLOOK_REFRESH_MS = 10 * 60 * 1000;
     const SPC_WPC_OUTLOOK_LABELS = {
         'spc:cat': 'Categorical', 'spc:torn': 'Tornado', 'spc:wind': 'Wind', 'spc:hail': 'Hail',
-        'spc:cigtorn': 'Tornado Intensity (CIG)', 'spc:cigwind': 'Wind Intensity (CIG)',
-        'spc:cighail': 'Hail Intensity (CIG)', 'spc:prob': 'Severe Probability',
-        'spc:cigprob': 'Severe Intensity (CIG)', 'wpc:ero': 'Excessive Rainfall'
+        'spc:prob': 'Severe Probability', 'wpc:ero': 'Excessive Rainfall'
     };
 
     // Which products each outlook day offers. Tornado, Wind and Hail (and
@@ -20273,10 +20259,8 @@
         switch (product) {
             case 'spc:cat': return day <= 3;
             case 'spc:torn': case 'spc:wind': case 'spc:hail':
-            case 'spc:cigtorn': case 'spc:cigwind': case 'spc:cighail':
                 return day <= 2;
             case 'spc:prob': return day >= 3;
-            case 'spc:cigprob': return day === 3;
             case 'wpc:ero': return day <= 5;
         }
         return false;
@@ -20291,9 +20275,46 @@
     function spcWpcOutlookDayLabel(day) {
         if (day === 1) return 'Today';
         if (day === 2) return 'Tomorrow';
-        const d = new Date();
-        d.setDate(d.getDate() + day - 1);
-        return d.toLocaleDateString(undefined, { weekday: 'short' });
+        return 'Day ' + day;
+    }
+
+    function spcWpcOutlookDayRange(product) {
+        switch (product) {
+            case 'spc:cat': return [1, 3];
+            case 'spc:torn': case 'spc:wind': case 'spc:hail': return [1, 2];
+            case 'spc:prob': return [3, 8];
+            case 'wpc:ero': return [1, 5];
+        }
+        return [1, 1];
+    }
+
+    // Keep only the selected day's discussion: start after its "Valid ..."
+    // line and stop before the next day, "&&", "$$" or the forecaster sign-off.
+    function cleanSpcWpcOutlookDiscussion(text, day) {
+        let t = String(text || '').replace(/\r\n?/g, '\n');
+        if (!t.trim()) return '';
+        let from = 0;
+        const dayMatch = new RegExp('^[ \\t]*Day[ \\t]+' + day + '\\b.*$', 'im').exec(t);
+        if (dayMatch) from = dayMatch.index;
+        const validRe = /^[ \t]*Valid\b.*$/im;
+        const validMatch = validRe.exec(t.slice(from));
+        if (validMatch) {
+            let start = from + validMatch.index + validMatch[0].length;
+            // A wrapped "Valid" line continues until the first blank line.
+            const blank = /\n[ \t]*\n/.exec(t.slice(start));
+            const next = t.slice(start).search(/\n[ \t]*\.\.\./);
+            if (blank && (next === -1 || blank.index <= next)) start += blank.index;
+            else if (next !== -1) start += next;
+            t = t.slice(start);
+        } else {
+            t = t.slice(from);
+        }
+        const ends = [/^[ \t]*Day[ \t]+\d+\b/im, /&&/, /\$\$/]
+            .map(function(re) { const m = re.exec(t); return m ? m.index : -1; })
+            .filter(function(i) { return i >= 0; });
+        if (ends.length) t = t.slice(0, Math.min.apply(null, ends));
+        t = t.replace(/(\n[ \t]*\.\.[^\n]*\.\.[^\n]*)+\s*$/, '');
+        return t.trim();
     }
 
     function syncSpcWpcOutlookControls() {
@@ -20317,12 +20338,9 @@
         }
         const tabs = document.getElementById('outlook-day-tabs');
         if (tabs) {
-            const maxDay = spcWpcOutlookProduct === 'wpc:ero' ? 5 : 8;
-            // Show three day tabs around the selected day; settings has all days.
-            let start = Math.max(1, Math.min(spcWpcOutlookDay - 1, maxDay - 2));
-            if (spcWpcOutlookDay <= 2) start = 1;
+            const range = spcWpcOutlookDayRange(spcWpcOutlookProduct);
             let html = '';
-            for (let d = start; d < start + 3 && d <= maxDay; d++) {
+            for (let d = range[0]; d <= range[1]; d++) {
                 html += '<button type="button" role="tab" aria-selected="' + (d === spcWpcOutlookDay) + '"'
                     + ' class="' + (d === spcWpcOutlookDay ? 'is-active' : '') + '"'
                     + ' title="Day ' + d + '" onclick="setSpcWpcOutlookDay(' + d + ')">'
@@ -20364,7 +20382,7 @@
         if (!SPC_WPC_OUTLOOK_LABELS[value]) return;
         spcWpcOutlookProduct = value;
         if (!spcWpcOutlookProductAvailable(value, spcWpcOutlookDay)) {
-            spcWpcOutlookDay = value === 'spc:prob' ? 4 : 1;
+            spcWpcOutlookDay = value === 'spc:prob' ? 3 : 1;
         }
         localStorage.setItem('report_spc_wpc_outlook_product', value);
         localStorage.setItem('report_spc_wpc_outlook_day', String(spcWpcOutlookDay));
@@ -20392,13 +20410,22 @@
         const status = document.getElementById('outlook-bar-status');
         if (status) status.textContent = 'Loading\u2026';
         try {
-            const url = WEATHER_WORKER_URL + '/api/weather/outlook?center=' + center +
-                '&day=' + day + '&type=' + type;
-            const response = await _weatherFetchRetry(url, { cache: 'no-store' });
-            if (!response.ok) throw new Error('Outlook ' + response.status);
-            const data = await response.json();
+            const fetchType = async function(t) {
+                const url = WEATHER_WORKER_URL + '/api/weather/outlook?center=' + center +
+                    '&day=' + day + '&type=' + t;
+                const response = await _weatherFetchRetry(url, { cache: 'no-store' });
+                if (!response.ok) throw new Error('Outlook ' + response.status);
+                return response.json();
+            };
+            // CIG intensity areas are drawn together with their base product.
+            const hasCig = center === 'spc' && (/^(torn|wind|hail)$/.test(type) || (type === 'prob' && day === 3));
+            const results = await Promise.all([
+                fetchType(type),
+                hasCig ? fetchType('cig' + type).catch(function() { return null; }) : Promise.resolve(null)
+            ]);
+            const data = results[0];
             if (generation !== spcWpcOutlookGeneration || !spcWpcOutlookVisible) return;
-            renderSpcWpcOutlook(data, center, type, day);
+            renderSpcWpcOutlook(data, center, type, day, results[1]);
             if (status) status.textContent = (data.features || []).length ? '' : 'No risk areas';
         } catch (error) {
             if (generation !== spcWpcOutlookGeneration) return;
@@ -20410,15 +20437,18 @@
         }
     }
 
-    function renderSpcWpcOutlook(data, center, type, day) {
+    function renderSpcWpcOutlook(data, center, type, day, cigData) {
         const L_ref = window.L;
         spcWpcOutlookLayer.clearLayers();
         removeReportingPopupEntries('spc-wpc-outlooks');
         const provider = center === 'wpc' ? 'WPC' : 'SPC';
         const productName = SPC_WPC_OUTLOOK_LABELS[center + ':' + type] || 'Outlook';
-        const discussionText = String(data && data.discussionText || '').trim();
-        const isCig = /^cig/.test(type);
-        (data && data.features || []).forEach(function(feature, index) {
+        const discussionText = cleanSpcWpcOutlookDiscussion(data && data.discussionText, day);
+        const allFeatures = (data && data.features || []).map(function(f) { return { f: f, cig: false }; })
+            .concat((cigData && cigData.features || []).map(function(f) { return { f: f, cig: true }; }));
+        allFeatures.forEach(function(item, index) {
+            const feature = item.f;
+            const isCig = item.cig;
             const props = feature.properties || {};
             const stroke = props.stroke || '#4fc3f7';
             const fill = props.fill || stroke;
@@ -20448,14 +20478,11 @@
                 popupKey: 'outlook:' + center + ':' + type + ':' + day + ':' + index,
                 title: escapeHtml(title),
                 meta: escapeHtml(provider + ' \u00B7 ' + productName +
-                    (props.EXPIRE_ISO ? ' \u00B7 until ' + spcWpcOutlookFormatTime(props.EXPIRE_ISO) : '')),
+                    (props.EXPIRE_ISO ? ' \u00B7 until ' + formatReportTime(props.EXPIRE_ISO) : '')),
                 detail: reportingPopupDetailRows([
-                    ['Outlook', provider + ' Day ' + day + ' ' + productName],
-                    ['Risk', riskLabel],
-                    ['Issued', spcWpcOutlookFormatTime(props.ISSUE_ISO)],
-                    ['Valid', spcWpcOutlookFormatTime(props.VALID_ISO)],
-                    ['Expires', spcWpcOutlookFormatTime(props.EXPIRE_ISO)],
-                    ['Forecaster', props.FORECASTER || ''],
+                    ['Issued', formatReportTime(props.ISSUE_ISO)],
+                    ['Valid', formatReportTime(props.VALID_ISO)],
+                    ['Expires', formatReportTime(props.EXPIRE_ISO)],
                     ['Discussion text', discussionText ||
                         'The official discussion text is unavailable right now.']
                 ])
