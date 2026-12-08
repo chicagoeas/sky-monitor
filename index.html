@@ -6697,6 +6697,8 @@
         return false;
     }
 
+    // Keep custom-card state through the official renderer's intermediate rebuild.
+    let customAlertViewState = null;
     // v1.0.4 FIX: Button BEFORE text div; proper HTML bullet rendering
     function captureAlertViewState() {
         const state = {
@@ -6705,6 +6707,25 @@
             expanded: {},
             innerScroll: {}
         };
+        const customCards = document.querySelectorAll('.custom-skymonitor-hazard .alert-full-text');
+        if (customCards.length) {
+            customAlertViewState = { pageX: state.pageX, pageY: state.pageY, expanded: {}, innerScroll: {} };
+            customCards.forEach(function(el) {
+                if (!el.id) return;
+                const id = el.id.replace('full-', '');
+                customAlertViewState.expanded[id] = el.style.display === 'block';
+                customAlertViewState.innerScroll[id] = el.scrollTop;
+            });
+        } else if (customAlertViewState) {
+            // An official feed can temporarily remove custom cards before their
+            // own feed returns; do not replace their saved state with an empty one.
+            state.pageX = customAlertViewState.pageX;
+            state.pageY = customAlertViewState.pageY;
+        }
+        if (customAlertViewState) {
+            Object.assign(state.expanded, customAlertViewState.expanded);
+            Object.assign(state.innerScroll, customAlertViewState.innerScroll);
+        }
         document.querySelectorAll('.alert-full-text').forEach(function(el) {
             if (el.style.display === 'block' && el.id) {
                 const id = el.id.replace('full-', '');
@@ -6719,6 +6740,7 @@
         if (!state) return;
         const restoreExpanded = function() {
             Object.keys(state.expanded || {}).forEach(function(id) {
+                if (!state.expanded[id]) return;
                 const el = document.getElementById('full-' + id);
                 const btn = document.getElementById('btn-' + id);
                 if (!el || !btn) return;
@@ -6751,6 +6773,7 @@
         const expanded = el.style.display === 'block';
         el.style.display = expanded ? 'none' : 'block';
         btn.textContent = expanded ? '\u25bc Show more' : '\u25b2 Show less';
+        captureAlertViewState();
     }
 
     // v1.0.4 FIX: NWS text rendered as HTML with bullet lists
@@ -6805,8 +6828,8 @@
             setTimeout(fitReportingMapTitle, 0);
         }
         if (tabId !== 'severe') {
-            document.querySelectorAll('.alert-full-text').forEach(el => { el.style.display = 'none'; });
-            document.querySelectorAll('.alert-expand-btn').forEach(btn => { btn.textContent = '\u25bc Show more'; });
+            document.querySelectorAll('.alert-full-text').forEach(el => { if (!el.closest('.custom-skymonitor-hazard')) el.style.display = 'none'; });
+            document.querySelectorAll('.alert-expand-btn').forEach(btn => { if (!btn.closest('.custom-skymonitor-hazard')) btn.textContent = '\u25bc Show more'; });
         }
         if (tabId === 'specs') {
             drawOrbit();
@@ -8895,6 +8918,7 @@
     async function renderMeteoAlarmAlerts(stack, banner) {
         const alerts = window.meteoAlarmAlerts || [];
         if (!alerts.length) {
+            captureAlertViewState();
             stack.innerHTML = "<div style='opacity:0.5; padding:20px;'>No active hazards.</div>";
             banner.style.display = 'none';
             return;
@@ -9021,6 +9045,7 @@
     async function renderPirateAlerts(stack, banner) {
         const alerts = window.pirateAlerts || [];
         if (!alerts.length) {
+            captureAlertViewState();
             stack.innerHTML = "<div style='opacity:0.5; padding:20px;'>No active hazards.</div>";
             banner.style.display = 'none';
             return;
@@ -9179,6 +9204,7 @@
                     // An empty official response is a legitimate no-alert
                     // result. Never advance from an official provider to
                     // PirateWeather here.
+                    captureAlertViewState();
                     stack.innerHTML = '';
                     checklist.style.display = 'none';
                     banner.style.display = 'none';
@@ -18990,6 +19016,7 @@
         if (!bounds.isValid()) return false;
 
         customSkyDeepLinkHandled = true;
+        syncReportingMapDayNightState();
         highlightCustomSkyDeepLinkEntry(entry);
         localStorage.setItem('report_custom_sky_alerts', '1');
         const customAlertsToggle = document.getElementById('custom-sky-alerts-toggle-cb');
@@ -19745,6 +19772,7 @@
 
     function syncReportingMapLayers() {
         if (!reportingMap) return;
+        syncReportingMapDayNightState();
         [
             { layer: alertPolygonLayer, visible: alertsVisible },
             {
@@ -27302,7 +27330,24 @@
         });
     }
 
+    function syncReportingMapDayNightState() {
+        const now = Date.now();
+        const sunWindow = _reportingMapSunWindow(now);
+        if (sunWindow) {
+            isNightAtStation = !(now > sunWindow.sunrise && now < sunWindow.sunset);
+        } else if (window._polarState === 'day' || window._polarState === 'night') {
+            isNightAtStation = window._polarState === 'night';
+        } else {
+            _restoreReportingMapDayNightState();
+        }
+        _syncReportingMapBasemap(!isNightAtStation);
+        _scheduleReportingMapDayNightUpdate();
+    }
+
     function _syncReportingMapBasemap(isDay) {
+        // Theme updates can arrive before Leaflet exists. Retain their state
+        // so a later map/card navigation does not initialize as daytime.
+        isNightAtStation = !isDay;
         if (!reportingMap || !reportingMapDayBaseLayer ||
             !reportingMapNightBaseLayer || !reportingMapLabelsLayer) return;
 
@@ -28011,7 +28056,7 @@
         reportingMapLabelsLayer = L_ref.tileLayer('https://{s}.basemaps.cartocdn.com/rastertiles/voyager_only_labels/{z}/{x}/{y}{r}.png?key=cb1_2ehr_1_46de56c8f59b2315b9ea2d11', {
             subdomains: 'abcd', maxZoom: 19, noWrap: true, pane: 'reporting-map-labels'
         });
-        _syncReportingMapBasemap(!isNightAtStation);
+        syncReportingMapDayNightState();
 
         // Layer 2 — LibreWXR live composite; historical mode swaps in IEM.
         setReportingRadarLayerForLocation();
