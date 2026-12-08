@@ -2142,8 +2142,9 @@
         }
         html.outlook-bar-on #outlook-bar { display: flex; }
         html.radar-route #outlook-bar { bottom: calc(48px + env(safe-area-inset-bottom)); }
+        /* The radar box sits above the outlook bar, rising as the bar grows. */
         html.radar-route.outlook-bar-on #historical-radar-controls {
-            bottom: calc(100px + env(safe-area-inset-bottom));
+            bottom: calc(48px + var(--outlook-bar-h, 46px) + 8px + env(safe-area-inset-bottom)) !important;
         }
         #outlook-product-select {
             flex: 1 1 auto; min-width: 0;
@@ -2161,7 +2162,7 @@
         #outlook-day-tabs button:disabled { opacity: 0.35; cursor: default; }
         #outlook-bar-status { font-size: 0.7em; color: #8aa0b5; flex: 0 0 auto; }
         #outlook-bar-status:empty { display: none; }
-        #outlook-bar.has-status-link { flex-wrap: wrap; }
+        #outlook-bar.has-status-link, #outlook-bar.has-panel { flex-wrap: wrap; }
         #outlook-bar.has-status-link #outlook-bar-status {
             flex: 1 1 100%; text-align: center; padding: 1px 0 2px;
         }
@@ -2172,17 +2173,15 @@
         }
         #outlook-discussion-panel {
             display: none;
-            /* Sits directly above the outlook bar, whatever the bar's height. */
-            position: absolute;
-            left: -1px; right: -1px;
-            bottom: calc(100% + 8px);
-            max-height: min(46vh, 380px);
+            /* Opens inside the bar, under the day buttons. */
+            flex: 1 1 100%;
+            min-width: 0;
+            max-height: min(38vh, 320px);
             box-sizing: border-box;
             flex-direction: column;
             border: 1px solid rgba(129, 212, 250, 0.34);
-            border-radius: 13px;
+            border-radius: 10px;
             background: #030f19;
-            box-shadow: 0 8px 26px rgba(0,0,0,0.42);
             pointer-events: auto;
         }
         #outlook-discussion-panel.is-open { display: flex; }
@@ -20406,14 +20405,40 @@
         const bar = document.getElementById('outlook-bar');
         if (bar) bar.classList.toggle('has-status-link', !!discussion);
         if (discussion) {
-            status.innerHTML = escapeHtml(text) + ' \u00B7 <button type="button" id="outlook-bar-discussion-btn"'
-                + ' aria-controls="outlook-discussion-panel" onclick="toggleSpcWpcOutlookDiscussion()">Discussion</button>';
+            // Tapping "No risk areas" reopens the discussion after the x closed it.
+            status.innerHTML = '<button type="button" id="outlook-bar-discussion-btn"'
+                + ' aria-controls="outlook-discussion-panel" onclick="openSpcWpcOutlookDiscussion()">'
+                + escapeHtml(text) + '</button>';
+            // Opens by itself for each new day/product, but a background
+            // refresh does not reopen it after the user closed it.
+            const key = spcWpcOutlookProduct + '|' + spcWpcOutlookDay;
+            const panel = document.getElementById('outlook-discussion-panel');
+            if (key !== spcWpcOutlookDiscussionKey || (panel && panel.classList.contains('is-open'))) {
+                openSpcWpcOutlookDiscussion();
+            }
+            spcWpcOutlookDiscussionKey = key;
         } else {
             status.textContent = text || '';
+            if (text !== 'Loading\u2026') spcWpcOutlookDiscussionKey = null;
         }
-        const panel = document.getElementById('outlook-discussion-panel');
-        if (discussion && panel && panel.classList.contains('is-open')) openSpcWpcOutlookDiscussion();
+        syncSpcWpcOutlookBarHeight();
     }
+    let spcWpcOutlookDiscussionKey = null;
+    // Publishes the bar's height so the radar box can stay above it.
+    function syncSpcWpcOutlookBarHeight() {
+        const bar = document.getElementById('outlook-bar');
+        if (!bar) return;
+        const h = bar.offsetHeight;
+        if (h) document.documentElement.style.setProperty('--outlook-bar-h', h + 'px');
+    }
+    (function() {
+        const start = function() {
+            const bar = document.getElementById('outlook-bar');
+            if (bar && window.ResizeObserver) new ResizeObserver(syncSpcWpcOutlookBarHeight).observe(bar);
+        };
+        if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start);
+        else start();
+    })();
     // NOAA hard-wraps its text at ~70 columns, which breaks up badly in a
     // narrow panel. Rejoin each paragraph, keeping "...HEADING..." lines.
     function reflowSpcWpcOutlookDiscussion(text) {
@@ -20437,10 +20462,15 @@
         document.getElementById('outlook-discussion-text').textContent =
             reflowSpcWpcOutlookDiscussion(d.text) || 'The official discussion text is unavailable right now.';
         panel.classList.add('is-open');
+        document.getElementById('outlook-bar').classList.add('has-panel');
+        syncSpcWpcOutlookBarHeight();
     }
     function closeSpcWpcOutlookDiscussion() {
         const panel = document.getElementById('outlook-discussion-panel');
         if (panel) panel.classList.remove('is-open');
+        const bar = document.getElementById('outlook-bar');
+        if (bar) bar.classList.remove('has-panel');
+        syncSpcWpcOutlookBarHeight();
     }
     function toggleSpcWpcOutlookDiscussion() {
         const panel = document.getElementById('outlook-discussion-panel');
@@ -20461,9 +20491,9 @@
         const select = document.getElementById('outlook-product-select');
         if (select) {
             Array.prototype.forEach.call(select.options, function(option) {
-                const ok = spcWpcOutlookProductAvailable(option.value, spcWpcOutlookDay);
-                option.disabled = !ok;
-                option.hidden = !ok;
+                // Every option stays listed; picking one moves to its closest day.
+                option.disabled = false;
+                option.hidden = false;
             });
             select.value = spcWpcOutlookProduct;
         }
@@ -20514,7 +20544,8 @@
         if (!SPC_WPC_OUTLOOK_LABELS[value]) return;
         spcWpcOutlookProduct = value;
         if (!spcWpcOutlookProductAvailable(value, spcWpcOutlookDay)) {
-            spcWpcOutlookDay = value === 'spc:prob' ? 3 : 1;
+            const range = spcWpcOutlookDayRange(value);
+            spcWpcOutlookDay = Math.max(range[0], Math.min(range[1], spcWpcOutlookDay));
         }
         localStorage.setItem('report_spc_wpc_outlook_product', value);
         localStorage.setItem('report_spc_wpc_outlook_day', String(spcWpcOutlookDay));
