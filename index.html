@@ -3991,7 +3991,7 @@
                 </div>
                 <div id="historical-radar-status" role="status" aria-live="polite"></div>
             </div>
-            <div id="outlook-bar" aria-label="SPC/WPC outlook selector">
+            <div id="outlook-bar" aria-label="SPC/WPC/CPC outlook selector">
                 <select id="outlook-product-select" onchange="setSpcWpcOutlookProduct(this.value)" aria-label="Outlook product">
                     <optgroup label="SPC">
                         <option value="spc:cat">Categorical</option>
@@ -4002,6 +4002,10 @@
                     </optgroup>
                     <optgroup label="WPC">
                         <option value="wpc:ero">Excessive Rainfall</option>
+                    </optgroup>
+                    <optgroup label="CPC">
+                        <option value="cpc:temp">Temperature</option>
+                        <option value="cpc:precip">Precipitation</option>
                     </optgroup>
                 </select>
                 <div id="outlook-day-tabs" role="tablist" aria-label="Outlook day"></div>
@@ -4094,7 +4098,7 @@
                     <label class="ios-toggle"><input type="checkbox" id="spc-wpc-md-toggle-cb" onchange="toggleSpcWpcMds()"><span class="ios-toggle-track"></span></label>
                 </div>
                 <div id="spc-wpc-outlook-row" style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
-                    <span style="font-size:0.82em; color:#ccc;">&#127783;&#65039; SPC/WPC Outlooks</span>
+                    <span style="font-size:0.82em; color:#ccc;">&#127783;&#65039; SPC/WPC/CPC Outlooks</span>
                     <label class="ios-toggle"><input type="checkbox" id="spc-wpc-outlook-toggle-cb" onchange="toggleSpcWpcOutlooks()"><span class="ios-toggle-track"></span></label>
                 </div>
                 <div style="border-top:1px solid rgba(255,255,255,0.08); margin:4px 0 10px;"></div>
@@ -20307,8 +20311,14 @@
     const SPC_WPC_OUTLOOK_REFRESH_MS = 10 * 60 * 1000;
     const SPC_WPC_OUTLOOK_LABELS = {
         'spc:cat': 'Categorical', 'spc:torn': 'Tornado', 'spc:wind': 'Wind', 'spc:hail': 'Hail',
-        'spc:prob': 'Severe Probability', 'wpc:ero': 'Excessive Rainfall'
+        'spc:prob': 'Severe Probability', 'wpc:ero': 'Excessive Rainfall',
+        'cpc:temp': 'Temperature', 'cpc:precip': 'Precipitation'
     };
+    // CPC has periods instead of days; the day slots 1-4 stand for these.
+    const CPC_OUTLOOK_PERIODS = ['610', '814', '1mo', '3mo'];
+    const CPC_OUTLOOK_PERIOD_LABELS = ['6-10 Day', '8-14 Day', '1 Month', '3 Month'];
+    function spcWpcOutlookIsCpc(product) { return String(product || '').indexOf('cpc:') === 0; }
+    function spcWpcOutlookProvider(center) { return String(center || 'spc').toUpperCase(); }
 
     // Which products each outlook day offers. Tornado, Wind and Hail (and
     // their CIG intensity layers) exist only for SPC Days 1-2.
@@ -20319,6 +20329,7 @@
                 return day <= 2;
             case 'spc:prob': return day >= 3;
             case 'wpc:ero': return day <= 5;
+            case 'cpc:temp': case 'cpc:precip': return day <= 4;
         }
         return false;
     }
@@ -20329,7 +20340,8 @@
         return day <= 3 ? 'spc:cat' : 'spc:prob';
     }
 
-    function spcWpcOutlookDayLabel(day) {
+    function spcWpcOutlookDayLabel(day, product) {
+        if (spcWpcOutlookIsCpc(product)) return CPC_OUTLOOK_PERIOD_LABELS[day - 1] || '';
         if (day === 1) return 'Today';
         if (day === 2) return 'Tomorrow';
         return 'Day ' + day;
@@ -20341,6 +20353,7 @@
             case 'spc:torn': case 'spc:wind': case 'spc:hail': return [1, 2];
             case 'spc:prob': return [3, 8];
             case 'wpc:ero': return [1, 5];
+            case 'cpc:temp': case 'cpc:precip': return [1, 4];
         }
         return [1, 1];
     }
@@ -20350,8 +20363,10 @@
     // A day heading is a line holding nothing but "Day 3" or "Day 4 and Day 5";
     // sentences that merely wrap onto a line starting "day 3/Wednesday..." or
     // "Day 4 ERO outlook" belong to the discussion and must not end it.
-    function cleanSpcWpcOutlookDiscussion(text, day) {
+    function cleanSpcWpcOutlookDiscussion(text, day, center) {
         let t = String(text || '').replace(/\r\n?/g, '\n');
+        // CPC text arrives already cut down to the selected period.
+        if (center === 'cpc') return t.trim();
         // WPC ends its page with "Day N threat area: www.wpc..." link lines.
         t = t.replace(/^[ \t]*Day[ \t]+\d+[ \t]+threat area:.*$/gim, '');
         if (!t.trim()) return '';
@@ -20517,8 +20532,10 @@
             for (let d = range[0]; d <= range[1]; d++) {
                 html += '<button type="button" role="tab" aria-selected="' + (d === spcWpcOutlookDay) + '"'
                     + ' class="' + (d === spcWpcOutlookDay ? 'is-active' : '') + '"'
-                    + ' title="Day ' + d + '" onclick="setSpcWpcOutlookDay(' + d + ')">'
-                    + escapeHtml(spcWpcOutlookDayLabel(d)) + '</button>';
+                    + ' title="' + (spcWpcOutlookIsCpc(spcWpcOutlookProduct)
+                        ? escapeHtml(CPC_OUTLOOK_PERIOD_LABELS[d - 1]) : 'Day ' + d)
+                    + '" onclick="setSpcWpcOutlookDay(' + d + ')">'
+                    + escapeHtml(spcWpcOutlookDayLabel(d, spcWpcOutlookProduct)) + '</button>';
             }
             tabs.innerHTML = html;
         }
@@ -20555,6 +20572,8 @@
 
     function setSpcWpcOutlookProduct(value) {
         if (!SPC_WPC_OUTLOOK_LABELS[value]) return;
+        // Day slots mean different things for CPC, so start from the first one.
+        if (spcWpcOutlookIsCpc(value) !== spcWpcOutlookIsCpc(spcWpcOutlookProduct)) spcWpcOutlookDay = 1;
         spcWpcOutlookProduct = value;
         if (!spcWpcOutlookProductAvailable(value, spcWpcOutlookDay)) {
             const range = spcWpcOutlookDayRange(value);
@@ -20580,12 +20599,21 @@
     // reporting map on that same outlook and day instead of the NOAA image.
     let spcWpcOutlookZoomPending = false;
     function openOutlookOnLiveMap(event) {
-        if (activeOutlookCenter !== 'spc' && activeOutlookCenter !== 'wpc') return true;
+        if (activeOutlookCenter !== 'spc' && activeOutlookCenter !== 'wpc' && activeOutlookCenter !== 'cpc') return true;
         if (_isOffline) return true;
+        let product, day;
+        if (activeOutlookCenter === 'cpc') {
+            // Week 3-4 has no map layer, so that image still opens at NOAA.
+            const slot = CPC_OUTLOOK_PERIODS.indexOf(cpcPeriod);
+            if (slot === -1) return true;
+            product = cpcMetric === 'precip' ? 'cpc:precip' : 'cpc:temp';
+            day = slot + 1;
+        } else {
+            product = activeOutlookCenter === 'wpc' ? 'wpc:ero' : 'spc:cat';
+            const range = spcWpcOutlookDayRange(product);
+            day = Math.max(range[0], Math.min(range[1], parseInt(activeSPCDay, 10) || 1));
+        }
         if (event) event.preventDefault();
-        const product = activeOutlookCenter === 'wpc' ? 'wpc:ero' : 'spc:cat';
-        const range = spcWpcOutlookDayRange(product);
-        const day = Math.max(range[0], Math.min(range[1], parseInt(activeSPCDay, 10) || 1));
         spcWpcOutlookVisible = true;
         spcWpcOutlookProduct = product;
         spcWpcOutlookDay = day;
@@ -20607,6 +20635,14 @@
     // reasonable share of the screen.
     function zoomToSpcWpcOutlookRisk() {
         if (!reportingMap || !spcWpcOutlookLayer || !window.L) return;
+        if (spcWpcOutlookIsCpc(spcWpcOutlookProduct)) {
+            // CPC covers the whole country: show the lower 48, unless the
+            // user's own location is Alaska or Hawaii.
+            if (_isAlaskaOrHawaiiLocation()) return;
+            reportingMap.invalidateSize({ pan: false, animate: false });
+            reportingMap.fitBounds([[24.3, -125], [49.6, -66.5]], { padding: [10, 10] });
+            return;
+        }
         let bounds = null;
         spcWpcOutlookLayer.eachLayer(function(layer) {
             if (!layer.getBounds) return;
@@ -20641,7 +20677,8 @@
         try {
             const fetchType = async function(t) {
                 const url = WEATHER_WORKER_URL + '/api/weather/outlook?center=' + center +
-                    '&day=' + day + '&type=' + t;
+                    '&day=' + day + '&type=' + t +
+                    (center === 'cpc' ? '&period=' + CPC_OUTLOOK_PERIODS[day - 1] : '');
                 const response = await _weatherFetchRetry(url, { cache: 'no-store' });
                 if (!response.ok) throw new Error('Outlook ' + response.status);
                 return response.json();
@@ -20661,8 +20698,10 @@
             }
             if (drawn) setSpcWpcOutlookStatus('', null);
             else setSpcWpcOutlookStatus('No risk areas', {
-                title: (center === 'wpc' ? 'WPC' : 'SPC') + ' Day ' + day + ' Discussion',
-                text: cleanSpcWpcOutlookDiscussion(data && data.discussionText, day)
+                title: center === 'cpc'
+                    ? 'CPC ' + CPC_OUTLOOK_PERIOD_LABELS[day - 1] + ' Discussion'
+                    : spcWpcOutlookProvider(center) + ' Day ' + day + ' Discussion',
+                text: cleanSpcWpcOutlookDiscussion(data && data.discussionText, day, center)
             });
         } catch (error) {
             if (generation !== spcWpcOutlookGeneration) return;
@@ -20680,9 +20719,10 @@
         const L_ref = window.L;
         spcWpcOutlookLayer.clearLayers();
         removeReportingPopupEntries('spc-wpc-outlooks');
-        const provider = center === 'wpc' ? 'WPC' : 'SPC';
+        const provider = spcWpcOutlookProvider(center);
+        const isCpc = center === 'cpc';
         const productName = SPC_WPC_OUTLOOK_LABELS[center + ':' + type] || 'Outlook';
-        const discussionText = cleanSpcWpcOutlookDiscussion(data && data.discussionText, day);
+        const discussionText = cleanSpcWpcOutlookDiscussion(data && data.discussionText, day, center);
         const allFeatures = (data && data.features || []).filter(spcWpcOutlookFeatureCurrent)
             .map(function(f) { return { f: f, cig: false }; })
             .concat((cigData && cigData.features || []).filter(spcWpcOutlookFeatureCurrent)
@@ -20700,11 +20740,12 @@
                     return {
                         pane: 'spc-wpc-outlooks',
                         color: stroke,
-                        weight: isCig ? 2.4 : 1.8,
-                        opacity: 0.95,
+                        weight: isCig ? 2.4 : (isCpc ? 0.6 : 1.8),
+                        opacity: isCpc ? 0.7 : 0.95,
                         dashArray: isCig ? '6 4' : null,
                         fillColor: fill,
-                        fillOpacity: isCig ? 0.12 : 0.28
+                        fillOpacity: isCig ? 0.12
+                            : (typeof props.fillOpacity === 'number' ? props.fillOpacity : 0.28)
                     };
                 }
             });
@@ -20721,8 +20762,16 @@
                 color: stroke,
                 popupKey: 'outlook:' + center + ':' + type + ':' + day + ':' + index,
                 title: escapeHtml(title),
-                meta: escapeHtml(provider + ' \u00B7 Day ' + day),
-                detail: reportingPopupDetailRows([
+                meta: escapeHtml(provider + ' \u00B7 ' +
+                    (isCpc ? CPC_OUTLOOK_PERIOD_LABELS[day - 1] : 'Day ' + day)),
+                detail: reportingPopupDetailRows(isCpc ? [
+                    ['Chance', props.PROBABILITY],
+                    ['Issued', props.ISSUE_ISO ? new Date(props.ISSUE_ISO).toLocaleDateString(undefined,
+                        { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' }) : ''],
+                    ['Valid', props.VALID_TEXT],
+                    ['Discussion text', discussionText ||
+                        'The official discussion text is unavailable right now.']
+                ] : [
                     ['Issued', formatReportTime(props.ISSUE_ISO)],
                     ['Valid', formatReportTime(props.VALID_ISO)],
                     ['Expires', formatReportTime(props.EXPIRE_ISO)],
