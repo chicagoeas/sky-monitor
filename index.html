@@ -18994,12 +18994,14 @@
     function updateReportingPopupEntry(entry, detail) {
         entry.detail = detail;
         const detailEl = document.getElementById(reportingPopupEntryIdFor(entry) + '-detail');
-        if (detailEl) detailEl.innerHTML = detail;
+        if (detailEl && detailEl.innerHTML !== detail) detailEl.innerHTML = detail;
     }
 
     function updateReportingPopupMetaEntry(entry) {
         const metaEl = document.getElementById(reportingPopupEntryIdFor(entry) + '-meta');
-        if (metaEl) metaEl.innerHTML = entry && entry.meta || '';
+        if (metaEl && metaEl.innerHTML !== (entry && entry.meta || '')) {
+            metaEl.innerHTML = entry && entry.meta || '';
+        }
     }
 
     function reportingPopupWidthForMap(mapWidth) {
@@ -19018,6 +19020,113 @@
             '--reporting-popup-width',
             normalReportingPopupWidth + 'px'
         );
+    }
+
+    // Keep open cards bound to the latest map entries, not a stale clicked copy.
+    function reportingPopupLiveProperties(entry) {
+        return entry.customAlertProperties || entry.nwsAlertProperties ||
+            entry._allOfficialAlertProperties || entry.alertProperties || {};
+    }
+
+    function reportingPopupSameItem(a, b) {
+        if (a === b) return true;
+        if (!a || !b || a.source !== b.source) return false;
+        if (a.popupKey && a.popupKey === b.popupKey) return true;
+        if (a.customAlertKey && a.customAlertKey === b.customAlertKey) return true;
+        if (a.customAlertIds && b.customAlertIds && a.customAlertIds.some(function(id) {
+            return b.customAlertIds.indexOf(id) !== -1;
+        })) return true;
+        const ap = reportingPopupLiveProperties(a);
+        const bp = reportingPopupLiveProperties(b);
+        const aid = ap.id || ap['@id'] || ap.feature_id;
+        const bid = bp.id || bp['@id'] || bp.feature_id;
+        if (aid && bid) return String(aid) === String(bid);
+        // IEM warning keys may change when an expiration is extended.
+        return !!ap.eventid && !!bp.eventid &&
+            String(ap.eventid) === String(bp.eventid) &&
+            String(ap.wfo || '') === String(bp.wfo || '') &&
+            String(ap.phenomena || '') === String(bp.phenomena || '') &&
+            String(ap.significance || '') === String(bp.significance || '');
+    }
+
+    function reportingPopupEntryHasEnded(entry, nowMs) {
+        // Archive cards describe a past frame and must not expire against now.
+        if (entry.archived || historicalRadarState.active) return false;
+        const props = reportingPopupLiveProperties(entry);
+        const status = String(props.status_en || props.status || props.state || '')
+            .trim().toLowerCase();
+        if (['ended', 'expired', 'cancelled', 'canceled', 'cancel', 'can', 'exp',
+            'inactive', 'closed', 'withdrawn', 'superseded', 'upg'].includes(status) ||
+            String(props.messageType || '').toLowerCase() === 'cancel' ||
+            props.active === false || props.is_active === false ||
+            props.replacedBy || props.replacedAt) return true;
+        if (entry.source === 'custom-skymonitor' &&
+            !isCustomAlertCurrentlyActive(props)) return true;
+        if (entry.source === 'nws' && isInactiveNwsAlertProperties(props, nowMs)) return true;
+        const expiry = entry.expires || allOfficialAlertExpiryValue(
+            props, entry.source === 'environment-canada' ? 'CA' : 'US'
+        );
+        const endDate = parseReportDate(expiry);
+        return !!endDate && endDate.getTime() <= nowMs;
+    }
+
+    function prepareReportingPopupLiveTiming(entry) {
+        if (typeof entry.refreshPopupTiming === 'function') return;
+        if (!['nws', 'environment-canada', 'custom-skymonitor'].includes(entry.source)) return;
+        const prefix = String(entry.meta || '').split(/\s*·\s*(?:Starts in|Expires|Expired)\b/i)[0];
+        entry.refreshPopupTiming = function(nowMs) {
+            if (this.archived || historicalRadarState.active) return;
+            const props = reportingPopupLiveProperties(this);
+            if (this.source === 'custom-skymonitor') {
+                const timing = formatCustomSkyAlertTiming(props);
+                this.meta = prefix + (timing ? ' · ' + escapeHtml(timing) : '');
+            } else {
+                this.meta = allOfficialAlertPopupMeta(props,
+                    this.source === 'environment-canada' ? 'CA' : 'US', nowMs);
+            }
+            updateReportingPopupMetaEntry(this);
+        };
+    }
+
+    function reconcileOpenReportingPopupEntries(entries, nowMs, latlng) {
+        const current = [];
+        entries.forEach(function(previous) {
+            let latest = reportingPopupEntries.find(function(candidate) {
+                return reportingPopupSameItem(previous, candidate);
+            });
+            // SPC MD replacements may still be loading their official text;
+            // retain the old card while its old outline is still on the map.
+            if (!latest && previous.layer && reportingMap &&
+                reportingMap.hasLayer(previous.layer)) latest = previous;
+            if (!latest || !reportingPopupSourceIsVisible(latest.source) ||
+                (latest.archived && !previous.archived && !historicalRadarState.active) ||
+                reportingPopupEntryHasEnded(latest, nowMs)) {
+                const card = previous._popupId && document.getElementById(previous._popupId);
+                if (card) card.remove();
+                return;
+            }
+            if (latest !== previous) {
+                latest._popupId = reportingPopupEntryIdFor(previous);
+                if (latest.loadDetails && !latest._detailsLoaded) {
+                    latest._detailsLoaded = true;
+                    latest.loadDetails(latlng).then(function(detail) {
+                        if (detail) updateReportingPopupEntry(latest, detail);
+                        else latest._detailsLoaded = false;
+                    }).catch(function() { latest._detailsLoaded = false; });
+                }
+                const title = document.getElementById(latest._popupId + '-title');
+                if (title) title.innerHTML = reportingPopupTitleHtml(latest);
+                const card = document.getElementById(latest._popupId);
+                if (card) card.style.borderLeftColor = latest.color || '#4fc3f7';
+                updateReportingPopupMetaEntry(latest);
+                if (latest.detail && !/Loading.*details/i.test(latest.detail)) {
+                    updateReportingPopupEntry(latest, latest.detail);
+                }
+            }
+            current.push(latest);
+        });
+        entries.splice(0, entries.length, ...current);
+        return entries.length > 0;
     }
 
     function openReportingPopup(sourceEntry, latlng, autoOpenEntry) {
@@ -19077,8 +19186,21 @@
             clearInterval(reportingPopupTimingRefreshTimer);
             reportingPopupTimingRefreshTimer = null;
         }
+        let popupEntryCount = nearby.length;
         const refreshPopupTimings = function() {
             const nowMs = Date.now();
+            if (!reconcileOpenReportingPopupEntries(nearby, nowMs, latlng)) {
+                reportingMap.closePopup(popup);
+                return;
+            }
+            const shell = popup.getElement && popup.getElement();
+            const header = shell && shell.querySelector('.reporting-popup-header');
+            if (header && popupEntryCount !== nearby.length) {
+                popupEntryCount = nearby.length;
+                const summary = document.createElement('div');
+                summary.innerHTML = buildReportingPopup(nearby, null, false);
+                header.textContent = summary.querySelector('.reporting-popup-header').textContent;
+            }
             nearby.forEach(function(entry) {
                 if (typeof entry.refreshPopupTiming === 'function') {
                     entry.refreshPopupTiming(nowMs);
@@ -19093,14 +19215,14 @@
                 }
             });
         };
-        refreshPopupTimings();
-        reportingPopupTimingRefreshTimer = setInterval(refreshPopupTimings, 15000);
+        reportingPopupTimingRefreshTimer = setInterval(refreshPopupTimings, 1000);
         reportingMap.once('popupclose', function() {
             if (reportingPopupTimingRefreshTimer) {
                 clearInterval(reportingPopupTimingRefreshTimer);
                 reportingPopupTimingRefreshTimer = null;
             }
         });
+        refreshPopupTimings();
         nearby.forEach(function(entry) {
             if (typeof entry.loadDetails === 'function' && !entry._detailsLoaded) {
                 entry._detailsLoaded = true;
@@ -19223,6 +19345,7 @@
     window.openCustomSkyMDFromRisk = openCustomSkyMDFromRisk;
 
     function registerReportingPopup(layer, entry) {
+        prepareReportingPopupLiveTiming(entry);
         entry.layer = layer;
         reportingPopupEntries.push(entry);
         layer.on('click', function(e) {
@@ -25290,6 +25413,8 @@
                   ], '') || (feature.id != null ? String(feature.id) : '');
                 registerReportingPopup(polygon, {
                     source: 'custom-skymonitor',
+                    customAlertProperties: props,
+                    expires: expires,
                     isPolygon: true,
                      popupKey: alertId || (isMd ? customSkyMDKey(feature) : '') ||
                          alertIdentifiers.join('|'),
@@ -29656,9 +29781,21 @@
             ]);
             // Nothing below waits on the network, so the old polygons are
             // replaced by the new ones without an empty frame in between.
+            const previousMapAlerts = reportingPopupEntries.filter(function(entry) {
+                return !entry.isAllOfficialAlert &&
+                    (entry.source === 'nws' || entry.source === 'environment-canada');
+            });
             alertPolygonLayer.clearLayers();
             removeReportingPopupEntries('nws');
             removeReportingPopupEntries('environment-canada');
+            previousMapAlerts.forEach(function(entry) {
+                const feedIndex = entry.source === 'environment-canada' ? 0 :
+                    (entry.nwsEventName === 'Special Weather Statement' ? 2 : 1);
+                if (!prefetchedAlertFeeds[feedIndex].ok) {
+                    reportingPopupEntries.push(entry);
+                    if (entry.layer) entry.layer.addTo(alertPolygonLayer);
+                }
+            });
             try {
                 var canadaRes = prefetchedAlertFeeds[0];
                 if (canadaRes.ok) {
@@ -29697,6 +29834,10 @@
                         });
                          registerReportingPopup(polygon, {
                             source: 'environment-canada',
+                            alertProperties: Object.assign({}, feature.properties, {
+                                onset: normalized.onset, expires: normalized.expires
+                            }),
+                            expires: normalized.expires,
                             allOfficialAlertCountry: 'CA',
                             allOfficialAlertEventName: normalized.title,
                             isPolygon: true,
