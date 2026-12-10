@@ -30197,7 +30197,37 @@
             setTimeout(function() { reject(new Error('Discussion body timed out')); }, ms);
         })]);
     }
+    // Heavy-snow SPC MDs use blue; convective MDs keep their red styling.
+    function reportingSpcDiscussionColor(entry) {
+        const attributes = entry.discussionAttributes || {};
+        const hazard = reportingDiscussionAttribute(attributes, [
+            'CONCERNING', 'CONCERN', 'HAZARD', 'HAZARD_TYPE', 'MD_TYPE', 'TYPE'
+        ]);
+        const text = String(entry.discussionText || reportingDiscussionAttribute(attributes, [
+            'MD_TEXT', 'DISCUSSION', 'NARRATIVE', 'TEXT', 'SUMMARY', 'DESCRIPTION',
+            'PRODUCT_TEXT', 'PRODUCTTEXT'
+        ]) || '');
+        // Prefer the stated concern, not incidental snow mentioned in a storm MD.
+        const concerning = text.match(/\bConcerning\s*(?:\.{2,}|:)\s*([^\r\n]+)/i);
+        const subject = concerning ? concerning[1] : (hazard || text);
+        return /\bheavy[\s-]+snow\b/i.test(subject) ? '#3b82f6' : '#ef4444';
+    }
+
+    function refreshReportingSpcDiscussionColor(entry) {
+        if (!entry || entry.provider !== 'SPC') return;
+        const color = reportingSpcDiscussionColor(entry);
+        entry.color = color;
+        if (entry.layer && typeof entry.layer.setStyle === 'function') {
+            entry.layer.setStyle({ color: color, fillColor: color });
+        }
+        if (entry._popupId) {
+            const card = document.getElementById(entry._popupId);
+            if (card) card.style.borderLeftColor = color;
+        }
+    }
+
     function refreshOpenReportingDiscussionPopup(entry) {
+        refreshReportingSpcDiscussionColor(entry);
         if (entry && entry.detail) {
             try { updateReportingPopupEntry(entry, entry.detail); } catch (e) {}
         }
@@ -30317,6 +30347,7 @@
                 entry.discussionText
             );
         }
+        refreshReportingSpcDiscussionColor(entry);
         entry.detail = reportingDiscussionDetail(entry, entry.discussionText);
         entry.meta = reportingDiscussionMeta(entry, Date.now());
         entry.refreshPopupTiming = function(nowMs) {
@@ -30455,6 +30486,9 @@
                 'Name', 'name'
             ]).replace(/[^a-z]/gi, '').toLowerCase();
             if (discussionName === 'noarea') return;
+            const discussionColor = reportingSpcDiscussionColor({
+                discussionAttributes: attributes
+            });
             const rings = feature.geometry && feature.geometry.rings;
             if (!Array.isArray(rings) || !rings.length) return;
             const polygonLayers = rings.map(function(ring) {
@@ -30486,10 +30520,10 @@
                 return latlngs.length >= 3
                     ? L_ref.polygon(latlngs, {
                         pane: 'spc-wpc-discussions',
-                        color: '#ef4444',
+                        color: discussionColor,
                         weight: 2.8,
                         opacity: 0.96,
-                        fillColor: '#ef4444',
+                        fillColor: discussionColor,
                         fillOpacity: 0.22
                     })
                     : null;
@@ -30528,11 +30562,13 @@
                 source: 'spc-wpc-discussions',
                 isPolygon: true,
                 popupNoun: 'discussion',
-                color: '#ef4444',
+                color: discussionColor,
                 popupKey: 'spc-md:' + (discussionNumber || feature.id || index),
                 title: escapeHtml('Mesoscale Discussion' +
                     (discussionNumber ? ' #' + discussionNumber : '')),
                 provider: 'SPC',
+                discussionAttributes: attributes,
+                layer: layer,
                 discussionNumber: discussionNumber,
                 sourceLabel: 'SPC',
                 officialUrl: officialUrl,
