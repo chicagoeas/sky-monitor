@@ -5375,10 +5375,16 @@
                     suburb.toLowerCase() === String(primaryCity).toLowerCase()) {
                     suburb = '';
                 }
-                var city = (suburb && primaryCity) ? suburb + ', ' + primaryCity : (suburb || primaryCity || 'Current Location');
+                var _savedLiveName = '';
+                try { _savedLiveName = localStorage.getItem('live_location_name') || ''; } catch (e) {}
+                // Offline / failed lookup: keep the last name that was saved
+                // instead of replacing it with a generic label.
+                var _lookupFailed = !results[0] && !photonData.address;
+                var city = (suburb && primaryCity) ? suburb + ', ' + primaryCity : (suburb || primaryCity || (_lookupFailed && _savedLiveName) || _savedLiveName || 'Current Location');
+                if (_lookupFailed && !_savedLiveName) return;
                 var livePanel = document.getElementById('coords-panel');
                 if (livePanel && localStorage.getItem('input_mode') === 'live') {
-                    try { localStorage.setItem('live_location_name', city); } catch (e) {}
+                    if (!_lookupFailed) { try { localStorage.setItem('live_location_name', city); } catch (e) {} }
                     livePanel.innerHTML = '<span style="color:#4fc3f7; font-size:0.85em; font-weight:700; letter-spacing:1px; cursor:pointer;" onclick="setInputView(\'city\')">📍 ' + escapeHtml(city) + '</span>';
                 }
             }).catch(function() {});
@@ -11434,6 +11440,9 @@
                 if (loadGeneration != null && loadGeneration !== weatherLoadGeneration) return;
                 window._pirateLoadFailed = true;
                 _isOffline = true;
+                _applyOfflineSyncTime();
+                _restoreOfflineTimeZone(requestLat, requestLon);
+                _restoreOutlookSnapshot();
                 // Both live sources unavailable — restore from IndexedDB cache
                 SkyDB.get(SkyDB.S.weather, 'last_conditions').then(function(c) {
                     if (!c) return;
@@ -11473,6 +11482,7 @@
                     if (!h || !h.data || !h.data.length) return;
                     window.pirateHourlyData = h.data;
                     window.pirateTimezoneOffset = h.tzOffset || 0;
+                    if (h.tzOffset != null && !stationTzOffset) stationTzOffset = h.tzOffset * 3600;
                     renderAnalyticsWhenReady();
                     // Do NOT call computeOutdoorScore here — alerts are not restored yet,
                     // so alert-override descriptions (heat advisory, etc.) would be wrong.
@@ -12308,6 +12318,69 @@
         });
         _refreshHourlyMetricValues();
         wrap.style.display = '';
+        _saveOutlookSnapshot();
+    }
+
+    // ── Offline helpers ─────────────────────────────────────────────────
+    // Save the Today/Tonight outlook exactly as shown so offline mode can
+    // show it instead of an empty Minutely Forecast.
+    var _outlookSnapshotTimer = null;
+    function _saveOutlookSnapshot() {
+        if (_isOffline) return;
+        clearTimeout(_outlookSnapshotTimer);
+        _outlookSnapshotTimer = setTimeout(function() {
+            if (_isOffline) return;
+            var g = function(id) { return document.getElementById(id); };
+            var wrap = g('hourly-outlook');
+            if (!wrap || wrap.style.display === 'none') return;
+            try {
+                SkyDB.set(SkyDB.S.weather, 'outlook_snapshot', {
+                    ts: Date.now(),
+                    title: (g('hourly-outlook-title') || {}).innerHTML || '',
+                    summary: (g('hourly-outlook-summary') || {}).innerText || '',
+                    cards: (g('hourly-outlook-cards') || {}).innerHTML || ''
+                });
+            } catch (e) {}
+        }, 1500);
+    }
+    function _restoreOutlookSnapshot() {
+        SkyDB.get(SkyDB.S.weather, 'outlook_snapshot').then(function(o) {
+            if (!o || !_isOffline) return;
+            // A rainy minutely forecast was showing when data was saved.
+            if (window._minuteHasPrecip === true) return;
+            var g = function(id) { return document.getElementById(id); };
+            window._minuteHasPrecip = false;
+            var head = g('minute-heading'); if (head) head.innerText = '';
+            var chart = g('minute-chart-wrap'); if (chart) chart.style.display = 'none';
+            var min = g('minuteSummary'); if (min) min.innerText = '';
+            var t = g('hourly-outlook-title'); if (t) t.innerHTML = o.title || '';
+            var su = g('hourly-outlook-summary'); if (su) su.innerText = o.summary || '';
+            var c = g('hourly-outlook-cards'); if (c) c.innerHTML = o.cards || '';
+            var w = g('hourly-outlook'); if (w) w.style.display = '';
+        }).catch(function() {});
+    }
+    // Offline counter counts from the last real update, not page open.
+    function _applyOfflineSyncTime() {
+        var saved = Number(localStorage.getItem('sm_last_sync'));
+        if (Number.isFinite(saved) && saved > 0) lastSyncTime = new Date(saved);
+        try { updateTimestamp(); } catch (e) {}
+    }
+    // Use the saved named time zone (CST etc.) while offline.
+    function _restoreOfflineTimeZone(rLat, rLon) {
+        try {
+            var key = _stationTimezoneLocationKey(rLat, rLon);
+            var zone = _cachedStationTimeZone(key);
+            if (!zone) {
+                var cached = JSON.parse(localStorage.getItem(STATION_TIME_ZONE_CACHE_KEY) || 'null');
+                zone = cached && _normalizeStationIanaTimeZone(cached.timeZone);
+            }
+            if (!zone) return;
+            stationTimeZone = zone;
+            stationTimeZoneLocationKey = key;
+            stationTimeZoneNameFormatter = null;
+            stationTimeZoneFormatterZone = '';
+            updateStationClock();
+        } catch (e) {}
     }
 
     function renderPirateHourly(hourlyData, timezoneOffset, targetCont) {
@@ -36626,7 +36699,7 @@
             // Version the registration so GitHub Pages does not keep serving an
             // older cached app shell after an inline HTML/JS update. The hourly
             // temperature renderer is part of this document, not sw.js.
-            navigator.serviceWorker.register('/sw.js?v=20261113-offscreen-alert-prefetch').then(function(reg) {
+            navigator.serviceWorker.register('/sw.js?v=20261211-weak-signal-offline').then(function(reg) {
                 _swReg = reg;
                 if ('PushManager' in window) {
                     setTimeout(function() {
