@@ -26,7 +26,7 @@ const TAG_PATHS = {
 
 // CDN libraries only — versioned URLs that never change.
 // The main HTML (./index.html) is intentionally NOT here; it uses network-first
-// so GitHub Pages updates always reach users immediately.
+// so site updates always reach users immediately.
 const STATIC_URLS = [
     'https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js',
     'https://unpkg.com/leaflet@1.9.4/dist/leaflet.css',
