@@ -2,7 +2,8 @@
 // Bump CACHE_VERSION whenever you deploy a breaking change.
 // All three sub-caches share the same version prefix so a single bump clears
 // everything consistently.
-const CACHE_VERSION = 'skymonitor-v1.1.9';
+const CACHE_VERSION = 'skymonitor-v1.3';
+// Kept the same on purpose so the saved offline page is not wiped by this update.
 const STATIC_CACHE  = `${CACHE_VERSION}-static`;   // CDN libs — cache-first
 const IMAGE_CACHE   = `${CACHE_VERSION}-images`;   // small icons — cache-on-use
 const RUNTIME_CACHE = `${CACHE_VERSION}-runtime`;  // HTML + same-origin — network-first
@@ -140,6 +141,61 @@ self.addEventListener('activate', (e) => {
     );
 });
 
+// ─── Weak-signal page loading ───────────────────────────────────────────────
+// With "barely any service" the network request never fails, it just hangs,
+// so the old network-first rule left a white screen. If a saved copy of the
+// page exists, give the network a limited time to deliver the WHOLE page
+// (not just the first bytes); otherwise show the saved copy right away and
+// keep downloading in the background so the next open is fresh.
+function pageLoadBudgetMs() {
+    const c = self.navigator && self.navigator.connection;
+    if (c) {
+        if (c.saveData) return 5000;
+        if (c.effectiveType === 'slow-2g' || c.effectiveType === '2g') return 3000;
+        if (typeof c.downlink === 'number' && c.downlink > 0 && c.downlink < 0.3) return 4000;
+        if (c.effectiveType === '3g') return 8000;
+    }
+    return 10000;
+}
+
+async function findSavedPage(request) {
+    return (await caches.match(request, { ignoreSearch: true })) ||
+        (await caches.match(new URL('/', self.location.origin).href)) ||
+        (await caches.match(new URL('/index.html', self.location.origin).href));
+}
+
+function navigationWithTimeout(networkRequest, cacheKey) {
+    // Download the full body, then rebuild a clean (non-redirected) Response.
+    const network = fetch(networkRequest).then(async (res) => {
+        if (!res.ok) return res;
+        const body = await res.clone().blob();
+        const headers = new Headers(res.headers);
+        const fresh = new Response(body, { status: res.status, statusText: res.statusText, headers });
+        caches.open(RUNTIME_CACHE).then((c) => {
+            c.put(cacheKey, fresh.clone());
+            trimCache(RUNTIME_CACHE, MAX_RUNTIME_ENTRIES);
+        }).catch(() => {});
+        return fresh;
+    });
+
+    return findSavedPage(cacheKey).then((saved) => {
+        const unavailable = () => new Response('SkyMonitor is temporarily unavailable.', {
+            status: 503, statusText: 'Service Unavailable',
+            headers: { 'Content-Type': 'text/plain; charset=utf-8' }
+        });
+        if (!saved) return network.catch(unavailable);
+        return new Promise((resolve) => {
+            let done = false;
+            const finish = (r) => { if (!done) { done = true; resolve(r); } };
+            const timer = setTimeout(() => finish(saved.clone()), pageLoadBudgetMs());
+            network.then((r) => {
+                clearTimeout(timer);
+                finish(r && r.ok ? r : saved.clone());
+            }).catch(() => { clearTimeout(timer); finish(saved.clone()); });
+        });
+    });
+}
+
 // ─── Fetch: tiered caching strategy ─────────────────────────────────────────
 self.addEventListener('fetch', (e) => {
     if (e.request.method !== 'GET') return;
@@ -162,23 +218,10 @@ self.addEventListener('fetch', (e) => {
         const appShell = new URL('/', self.location.origin);
 
         e.respondWith(
-            fetch(new Request(appShell.href, {
+            navigationWithTimeout(new Request(appShell.href, {
                 cache: 'no-store',
                 redirect: 'follow'
-            }))
-                .catch(() => caches.match(appShell.href))
-                .then((response) =>
-                    response || new Response(
-                        'SkyMonitor is temporarily unavailable.',
-                        {
-                            status: 503,
-                            statusText: 'Service Unavailable',
-                            headers: {
-                                'Content-Type': 'text/plain; charset=utf-8'
-                            }
-                        }
-                    )
-                )
+            }), appShell.href)
         );
 
         return;
@@ -251,6 +294,12 @@ self.addEventListener('fetch', (e) => {
             })
         );
 
+        return;
+    }
+
+    // 4a. Page loads (the main HTML) — network-first with a weak-signal timeout.
+    if (e.request.mode === 'navigate' && url.startsWith(self.location.origin)) {
+        e.respondWith(navigationWithTimeout(e.request, e.request));
         return;
     }
 
