@@ -96,10 +96,18 @@ async function trimCache(cacheName, maxEntries) {
     const cache = await caches.open(cacheName);
     const keys = await cache.keys();
 
-    if (keys.length > maxEntries) {
+    // Never trim away the saved app page itself; it is what shows offline.
+    const isPage = (k) => {
+        const p = new URL(k.url).pathname;
+        return p === '/' || p === '/index.html' || p.replace(/\/+$/, '') === '/radar';
+    };
+    const removable = keys.filter((k) => !isPage(k));
+    const extra = keys.length - maxEntries;
+
+    if (extra > 0) {
         await Promise.all(
-            keys
-                .slice(0, keys.length - maxEntries)
+            removable
+                .slice(0, extra)
                 .map((k) => cache.delete(k))
         );
     }
@@ -161,7 +169,8 @@ function pageLoadBudgetMs() {
 async function findSavedPage(request) {
     return (await caches.match(request, { ignoreSearch: true })) ||
         (await caches.match(new URL('/', self.location.origin).href)) ||
-        (await caches.match(new URL('/index.html', self.location.origin).href));
+        (await caches.match(new URL('/index.html', self.location.origin).href)) ||
+        (await caches.match(new URL('/', self.location.origin).href, { ignoreSearch: true }));
 }
 
 function navigationWithTimeout(networkRequest, cacheKey) {
@@ -171,10 +180,13 @@ function navigationWithTimeout(networkRequest, cacheKey) {
         const body = await res.clone().blob();
         const headers = new Headers(res.headers);
         const fresh = new Response(body, { status: res.status, statusText: res.statusText, headers });
-        caches.open(RUNTIME_CACHE).then((c) => {
-            c.put(cacheKey, fresh.clone());
-            trimCache(RUNTIME_CACHE, MAX_RUNTIME_ENTRIES);
-        }).catch(() => {});
+        // Copy BEFORE handing the page to the browser: once the browser reads
+        // it, a later clone() throws and the page would never be saved.
+        const toCache = fresh.clone();
+        caches.open(RUNTIME_CACHE)
+            .then((c) => c.put(cacheKey, toCache))
+            .then(() => trimCache(RUNTIME_CACHE, MAX_RUNTIME_ENTRIES))
+            .catch(() => {});
         return fresh;
     });
 
