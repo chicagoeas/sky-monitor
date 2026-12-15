@@ -1892,7 +1892,8 @@
             color: #ff8a9a; background: rgba(255,23,68,0.17);
         }
         .nws-alert-tag--pds { color: #f5c66b; background: rgba(245,158,11,0.14); }
-        .nws-alert-tag--considerable { color: #ffd166; background: rgba(255,193,7,0.12); }
+        .nws-alert-tag--considerable,
+        .nws-alert-tag--significant { color: #ffd166; background: rgba(255,193,7,0.12); }
         .nws-alert-tag--destructive,
         .nws-alert-tag--catastrophic {
             color: #ff9b86; background: rgba(255,87,51,0.16);
@@ -18487,7 +18488,8 @@
         if (!entry || entry.source !== 'nws' || !entry.layer) return false;
         const props = entry.nwsAlertProperties || {};
         const phenomena = String(props.phenomena || '').toUpperCase();
-        return phenomena === 'TO' || phenomena === 'SV' || phenomena === 'FF';
+        return phenomena === 'TO' || phenomena === 'SV' || phenomena === 'FF' ||
+            phenomena === 'SQ';
     }
 
     function preloadVisibleReportingNwsAlertMetadata() {
@@ -18741,6 +18743,7 @@
             if (/\bTORNADO WARNING\b/.test(eventLabel)) phenomena = 'TO';
             else if (/\bSEVERE THUNDERSTORM WARNING\b/.test(eventLabel)) phenomena = 'SV';
             else if (/\bFLASH FLOOD WARNING\b/.test(eventLabel)) phenomena = 'FF';
+            else if (/\bSNOW SQUALL WARNING\b/.test(eventLabel)) phenomena = 'SQ';
         }
 
         // Impact badges are driven only by structured NWS CAP/IEM threat-tag
@@ -18773,6 +18776,15 @@
         }
         var flashFloodThreat = parameterValue('flashFloodDamageThreat') ||
             parameterValue('floodtag_damage');
+        // Snow Squall Warnings carry the official impact tag as CAP
+        // `snowSquallImpact`, IEM `squalltag`, or the standardized product
+        // footer line "SNOW SQUALL IMPACT...SIGNIFICANT".
+        var snowSquallImpact = parameterValue('snowSquallImpact') ||
+            parameterValue('squalltag');
+        var isSignificantSnowSquall = phenomena === 'SQ' &&
+            (/\bSIGNIFICANT\b/.test(snowSquallImpact) ||
+                /\bSNOW\s+SQUALL\s+IMPACT\s*\.{2,}\s*SIGNIFICANT\b/
+                    .test(nwsText));
         var isEmergencyFlag = ['TRUE', '1', 'YES'].indexOf(
             parameterValue('is_emergency')
         ) !== -1;
@@ -18832,6 +18844,10 @@
                 // threshold; show one emergency badge, not two competing tags.
             } else if (flashFloodThreat === 'CONSIDERABLE') {
                 tags.push({ label: 'Considerable', kind: 'considerable' });
+            }
+        } else if (phenomena === 'SQ') {
+            if (isSignificantSnowSquall) {
+                tags.push({ label: 'Significant', kind: 'significant' });
             }
         }
         return {
