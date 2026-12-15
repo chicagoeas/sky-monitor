@@ -30498,12 +30498,37 @@
                     if (product && product.issued) entry.issued = product.issued;
                     if (product && product.validWindow) entry.validWindow = product.validWindow;
                 } else {
-                    const response = await _weatherFetchRetry(entry.officialUrl, {
-                        cache: 'no-store'
-                    });
-                    if (!response.ok) throw new Error('Official discussion ' + response.status);
-                    const html = await reportingReadBodyWithTimeout(response.text(), 15000);
-                    officialText = reportingDiscussionTextFromHtml(html);
+                    // SPC's site intermittently stalls, so ask the Worker
+                    // first (it keeps a cached copy of each discussion) and
+                    // only then fall back to spc.noaa.gov directly.
+                    if (entry.provider === 'SPC' && entry.discussionNumber) {
+                        try {
+                            const cachedResponse = await _weatherFetchRetry(
+                                WEATHER_WORKER_URL + '/api/weather/spc-md?id=' +
+                                    encodeURIComponent(entry.discussionNumber),
+                                { cache: 'no-store' },
+                                [8000]
+                            );
+                            if (cachedResponse.ok) {
+                                const product = await reportingReadBodyWithTimeout(
+                                    cachedResponse.json(), 8000
+                                );
+                                officialText = String(
+                                    product && product.discussionText || ''
+                                ).trim();
+                            }
+                        } catch (workerError) {
+                            officialText = '';
+                        }
+                    }
+                    if (!officialText) {
+                        const response = await _weatherFetchRetry(entry.officialUrl, {
+                            cache: 'no-store'
+                        }, [9000, 12000]);
+                        if (!response.ok) throw new Error('Official discussion ' + response.status);
+                        const html = await reportingReadBodyWithTimeout(response.text(), 15000);
+                        officialText = reportingDiscussionTextFromHtml(html);
+                    }
                 }
                 if (officialText) {
                     entry.discussionText = prepareReportingDiscussionText(
