@@ -30049,6 +30049,12 @@
         syncReportingMapLayers();
         ensureReportPinMarker();
 
+        // Reports load alongside the alert feeds, so a slow or failing alert
+        // feed can no longer delay them or stop them from appearing.
+        const mapReportsPromise = loadMapReports().catch(function(error) {
+            console.warn('[SkyMonitor] Map reports failed:', error);
+        });
+
         // Load both official alert feeds on every refresh. Alert overlays are
         // map data, not location-provider routing: a Canadian location should
         // still show active NWS polygons, and a U.S. location should still
@@ -30217,9 +30223,13 @@
         } catch(e) {}
 
         // Active SkyMonitor custom alert polygons from the Cloudflare Worker
-        await loadCustomSkyAlerts();
+        try {
+            await loadCustomSkyAlerts();
+        } catch (error) {
+            console.warn('[SkyMonitor] Custom alerts failed:', error);
+        }
 
-        await loadMapReports();
+        await mapReportsPromise;
         if (allOfficialAlertsVisible) {
             await loadAllOfficialAlertsForMap();
         }
@@ -31153,10 +31163,37 @@
             .join(', ');
     }
 
+    // Only the newest report load may redraw: an older, slower response
+    // must never overwrite (or wipe) what a newer one has drawn.
+    let mapReportsRequestSeq = 0;
+    let mapReportsRetryTimer = null;
+    let lsrEmptyResponseStreak = 0;
+    function fetchMapReportsJson(url, timeoutMs) {
+        const controller = typeof AbortController === 'function' ? new AbortController() : null;
+        const timer = setTimeout(function() {
+            if (controller) controller.abort();
+        }, timeoutMs || 15000);
+        return fetch(url, controller ? { signal: controller.signal } : undefined)
+            .then(function(response) { return response.ok ? response.json() : null; })
+            .catch(function(error) {
+                console.warn('[SkyMonitor] Report feed failed:', url, error);
+                return null;
+            })
+            .finally(function() { clearTimeout(timer); });
+    }
+    function scheduleMapReportsRetry() {
+        if (mapReportsRetryTimer) return;
+        mapReportsRetryTimer = setTimeout(function() {
+            mapReportsRetryTimer = null;
+            if (!historicalRadarState.active && window._radarRefreshTimer) loadMapReports();
+        }, 15000);
+    }
+
     async function loadMapReports() {
         if (!lsrLayer || !userReportLayer) return;
         const L_ref = window.L;
         if (!L_ref) return;
+        const requestSeq = ++mapReportsRequestSeq;
         const historicalTimestampMs = arguments.length ? Number(arguments[0]) : 0;
         const isHistorical = isFinite(historicalTimestampMs) && historicalTimestampMs > 0;
         const showOlder = !!document.getElementById('show-older-reports')?.checked;
@@ -31191,13 +31228,31 @@
                     ),
                     { cache: 'no-store' }
                 )
-                : await fetch(lsrUrl).then(function(response) {
-                    return response.ok ? response.json() : null;
-                });
+                : await fetchMapReportsJson(lsrUrl, 15000);
+            if (requestSeq !== mapReportsRequestSeq) return;
+            const lsrFeatureCount = lsrData && Array.isArray(lsrData.features)
+                ? lsrData.features.length : -1;
+            // A failed live download, or one sudden empty answer while reports
+            // are on the map, keeps the current reports and tries again soon.
+            let keepCurrentLsr = false;
+            if (!isHistorical) {
+                if (lsrFeatureCount < 0) {
+                    keepCurrentLsr = true;
+                } else if (lsrFeatureCount === 0 && lsrLayer.getLayers().length &&
+                    lsrEmptyResponseStreak < 1) {
+                    lsrEmptyResponseStreak++;
+                    keepCurrentLsr = true;
+                } else {
+                    lsrEmptyResponseStreak = 0;
+                }
+                if (keepCurrentLsr) scheduleMapReportsRetry();
+            }
             // Swap only after the download so reports do not blink.
+            if (!keepCurrentLsr) {
             lsrLayer.clearLayers();
             removeReportingPopupEntries('iem-lsr');
-            if (lsrData) {
+            }
+            if (lsrData && !keepCurrentLsr) {
                     const LSR_ICON_TYPES = { tornado:'Tornado / Funnel Cloud', funnel:'Tornado / Funnel Cloud', hail:'Hail', wind:'Wind Damage', wnd:'Wind Damage', tstm:'Thunderstorm', flood:'Flooding', snow:'Heavy Snow', rain:'Rain', ice:'Ice / Freezing Rain', lightning:'Lightning Strike', fire:'Fire', dust:'Dust Storm', fog:'Fog', trop:'Tropical Cyclone', cyclone:'Tropical Cyclone' };
                  const LSR_COLORS = { tornado:'#ff1744', funnel:'#90a4ae', hail:'#e0f7fa', wind:'#ff9100', wnd:'#ff9100', tstm:'#ffeb3b', flood:'#00e676', snow:'#ffffff', rain:'#4fc3f7', fire:'#ff5722', ice:'#81d4fa', lightning:'#90a4ae', dust:'#c8a800', fog:'#90a4ae', trop:'#e040fb', cyclone:'#e040fb' };
                 // IEM uses several abbreviated storm-report type names. Resolve
@@ -31216,14 +31271,15 @@
                     'snow squalls': { icon: 'Snow Squall', color: '#ffffff' }
                 };
                 (lsrData.features || []).forEach(function(f) {
-                    if (!f.geometry || !f.geometry.coordinates) return;
-                    const lo = f.geometry.coordinates[0], la = f.geometry.coordinates[1];
-                    const props = f.properties;
+                    if (!f || !f.geometry || !Array.isArray(f.geometry.coordinates)) return;
+                    const lo = Number(f.geometry.coordinates[0]), la = Number(f.geometry.coordinates[1]);
+                    if (!isFinite(lo) || !isFinite(la)) return;
+                    const props = f.properties || {};
                     const reportDate = parseReportDate(props.valid);
                     if (isHistorical && (!reportDate ||
                         reportDate.getTime() > now ||
                         reportDate.getTime() < now - lsrHours * 3600 * 1000)) return;
-                     const rawLsrType = props.typetext || props.type || '';
+                     const rawLsrType = String(props.typetext || props.type || '');
                      const lsrTypeLabel = normalizeIemLsrTypeLabel(rawLsrType);
                      const typeKey = rawLsrType.toLowerCase().replace(/[-_]+/g, ' ').replace(/\s+/g, ' ').trim();
                     const exactStyle = LSR_EXACT_STYLES[typeKey];
@@ -31302,9 +31358,13 @@
                     REPORTS_WORKER_URL,
                     { cache: 'no-store' }
                 )
-                : await fetch(REPORTS_WORKER_URL).then(function(response) {
-                    return response.ok ? response.json() : null;
-                });
+                : await fetchMapReportsJson(REPORTS_WORKER_URL, 15000);
+            if (requestSeq !== mapReportsRequestSeq) return;
+            // A failed live download keeps the reports already on the map.
+            if (!payload && !isHistorical) {
+                scheduleMapReportsRetry();
+                return;
+            }
             // Swap only after the download so reports do not blink.
             userReportLayer.clearLayers();
             removeReportingPopupEntries('skymonitor-reports');
