@@ -91,26 +91,15 @@
                     document.documentElement.classList.add('skip-launch');
                 }
             } catch (e) {}
-        })();
-    </script>
-    <!-- Redirect visitors from the legacy GitHub Pages URL to the canonical site. -->
-    <script>
-        (() => {
-            if (window.location.hostname !== 'chicagoeas.github.io') return;
-
-            const legacyPrefix = '/sky-monitor';
-            let path = window.location.pathname;
-
-            if (path === legacyPrefix) {
-                path = '/';
-            } else if (path.startsWith(legacyPrefix + '/')) {
-                path = path.slice(legacyPrefix.length);
-            }
-
-            window.location.replace(
-                'https://skymonitor.app' + path +
-                window.location.search + window.location.hash
-            );
+            // The launch splash is for phones only: never on desktops,
+            // touchscreen laptops (e.g. Surface) or tablets/iPads.
+            try {
+                var uaData = navigator.userAgentData;
+                var isMobileDevice = (uaData && typeof uaData.mobile === 'boolean')
+                    ? uaData.mobile
+                    : /iPhone|iPod|Android.*Mobile|Windows Phone|BlackBerry|webOS/i.test(navigator.userAgent || '');
+                if (!isMobileDevice) document.documentElement.classList.add('skip-launch');
+            } catch (e) {}
         })();
     </script>
     <link rel="icon" type="image/png" href="https://cdn-icons-png.flaticon.com/512/1779/1779927.png">
@@ -229,6 +218,17 @@
             padding: 0 !important;
             overflow: hidden;
         }
+        /* Keep the fullscreen map from scrolling up after a pan. */
+        html.radar-route #reporting-map-card .toolkit-header {
+            margin-bottom: 0 !important;
+        }
+        html.radar-route,
+        html.radar-route body,
+        html.radar-route #dashboard,
+        html.radar-route #reporting-tab,
+        html.radar-route #reporting-map-card {
+            overflow: clip !important;
+        }
         html.radar-route #launch-screen,
         html.radar-route #skyCanvas,
         html.radar-route #rainCanvas,
@@ -301,7 +301,7 @@
             position: absolute;
             top: calc(56px + env(safe-area-inset-top, 0px));
             left: 12px;
-            z-index: 1100;
+            z-index: 2600; /* in front of the radar box, outlook bar and map popups */
             width: min(330px, calc(100vw - 24px));
             box-sizing: border-box;
             margin: 0 !important;
@@ -1841,11 +1841,15 @@
         }
         #reporting-map .leaflet-popup-close-button {
             color: #fff !important; font-size: 20px !important; font-weight: 800;
-            padding: 7px 9px 0 0 !important; z-index: 3;
+            top: 0; right: 4px; width: 28px; height: 27px;
+            display: flex; align-items: center; justify-content: center;
+            line-height: 1 !important; padding: 0 !important; z-index: 3;
         }
         #tropical-route-map .leaflet-popup-close-button {
             color: #fff !important; font-size: 20px !important; font-weight: 800;
-            padding: 7px 9px 0 0 !important; z-index: 3;
+            top: 0; right: 4px; width: 28px; height: 27px;
+            display: flex; align-items: center; justify-content: center;
+            line-height: 1 !important; padding: 0 !important; z-index: 3;
         }
         #tropical-route-map .leaflet-popup.tropical-forecast-leaflet-popup .leaflet-popup-content {
             box-sizing: border-box;
@@ -1888,7 +1892,8 @@
             color: #ff8a9a; background: rgba(255,23,68,0.17);
         }
         .nws-alert-tag--pds { color: #f5c66b; background: rgba(245,158,11,0.14); }
-        .nws-alert-tag--considerable { color: #ffd166; background: rgba(255,193,7,0.12); }
+        .nws-alert-tag--considerable,
+        .nws-alert-tag--significant { color: #ffd166; background: rgba(255,193,7,0.12); }
         .nws-alert-tag--destructive,
         .nws-alert-tag--catastrophic {
             color: #ff9b86; background: rgba(255,87,51,0.16);
@@ -1918,6 +1923,21 @@
         }
         .reporting-popup-card.is-open .reporting-popup-card-detail { display: block; }
         .reporting-popup-card-detail b { color: #fff; }
+        /* Road webcam layer */
+        .road-webcam-icon { background: none; border: none; }
+        .road-webcam-dot {
+            width: 22px; height: 22px; border-radius: 50%;
+            background: #4fc3f7; border: 1.5px solid #0b1e2d;
+            box-shadow: 0 1px 3px rgba(0,0,0,0.5);
+            display: flex; align-items: center; justify-content: center;
+            font-size: 12px; line-height: 1; cursor: pointer;
+        }
+        .road-webcam-shot { margin: 0 0 10px; }
+        .road-webcam-shot img {
+            display: block; width: 100%; height: auto; min-height: 60px;
+            border-radius: 8px; background: rgba(255,255,255,0.06);
+        }
+        .road-webcam-shot span { display: block; font-size: 0.85em; color: #cdd5e0; margin-bottom: 4px; }
         .reporting-popup-card-detail p {
             display: grid; grid-template-columns: minmax(64px, 30%) minmax(0, 1fr);
              column-gap: 6px; align-items: start; margin: 2px 0 0;
@@ -3757,7 +3777,7 @@
                     <button class="btn-opt" onclick="switchCPCPeriod('3mo', this)">Three Month</button>
                 </div>
             </div>
-            <a id="spc-link" target="_blank" title="Click to view full size on NOAA">
+            <a id="spc-link" target="_blank" title="Click to open" onclick="return openOutlookOnLiveMap(event)">
                 <div style="background:#111; border-radius:15px; overflow:hidden; border:1px solid #333; margin-bottom:20px;">
                     <img id="spc-map" style="width:100%; display:block; min-height:200px;">
                 </div>
@@ -3982,7 +4002,7 @@
                 </div>
                 <div id="historical-radar-status" role="status" aria-live="polite"></div>
             </div>
-            <div id="outlook-bar" aria-label="SPC/WPC outlook selector">
+            <div id="outlook-bar" aria-label="SPC/WPC/CPC outlook selector">
                 <select id="outlook-product-select" onchange="setSpcWpcOutlookProduct(this.value)" aria-label="Outlook product">
                     <optgroup label="SPC">
                         <option value="spc:cat">Categorical</option>
@@ -3993,6 +4013,10 @@
                     </optgroup>
                     <optgroup label="WPC">
                         <option value="wpc:ero">Excessive Rainfall</option>
+                    </optgroup>
+                    <optgroup label="CPC">
+                        <option value="cpc:temp">Temperature</option>
+                        <option value="cpc:precip">Precipitation</option>
                     </optgroup>
                 </select>
                 <div id="outlook-day-tabs" role="tablist" aria-label="Outlook day"></div>
@@ -4080,12 +4104,16 @@
                     <span style="font-size:0.82em; color:#ccc;">&#128204; Local Storm Reports <span id="lsr-us-only" style="display:none; color:#8aa0b5; font-size:0.9em;">(US only)</span></span>
                     <label class="ios-toggle"><input type="checkbox" id="lsr-toggle-cb" onchange="toggleLSR()"><span class="ios-toggle-track"></span></label>
                 </div>
+                <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+                    <span style="font-size:0.82em; color:#ccc;">&#128247; Road Webcams <span style="color:#8aa0b5; font-size:0.9em;">(Wyoming)</span></span>
+                    <label class="ios-toggle"><input type="checkbox" id="webcam-toggle-cb" onchange="toggleRoadWebcams()"><span class="ios-toggle-track"></span></label>
+                </div>
                  <div id="spc-wpc-md-row" style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
                      <span style="font-size:0.82em; color:#ccc;">&#127785;&#65039; SPC/WPC MD/MPDs <span id="spc-wpc-md-us-only" style="display:none; color:#8aa0b5; font-size:0.9em;">(U.S. only)</span></span>
                     <label class="ios-toggle"><input type="checkbox" id="spc-wpc-md-toggle-cb" onchange="toggleSpcWpcMds()"><span class="ios-toggle-track"></span></label>
                 </div>
                 <div id="spc-wpc-outlook-row" style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
-                    <span style="font-size:0.82em; color:#ccc;">&#127783;&#65039; SPC/WPC Outlooks</span>
+                    <span style="font-size:0.82em; color:#ccc;">&#127783;&#65039; SPC/WPC/CPC Outlooks</span>
                     <label class="ios-toggle"><input type="checkbox" id="spc-wpc-outlook-toggle-cb" onchange="toggleSpcWpcOutlooks()"><span class="ios-toggle-track"></span></label>
                 </div>
                 <div style="border-top:1px solid rgba(255,255,255,0.08); margin:4px 0 10px;"></div>
@@ -4264,7 +4292,7 @@
             var keys = ['waddle_lat','waddle_lon','waddle_city','input_mode','data_complexity',
                         'skymonitor_swipe','pref_alert_enabled','pref_alert_type',
                         'pref_spc_outlook','pref_spc_md','pref_wpc_outlook','pref_wpc_mpd','pref_custom_alerts',
-                         'report_radar_on','report_radar_single_site','report_radar_product','report_radar_product_family','report_alerts_on','report_lsr_on',
+                         'report_radar_on','report_radar_single_site','report_radar_product','report_radar_product_family','report_alerts_on','report_lsr_on','report_webcams_on',
                         'report_show_older','report_privacy_mode','report_custom_sky_alerts'];
             get(S.settings, '__migrated_v1').then(function(done) {
                 if (done) return;
@@ -5347,10 +5375,16 @@
                     suburb.toLowerCase() === String(primaryCity).toLowerCase()) {
                     suburb = '';
                 }
-                var city = (suburb && primaryCity) ? suburb + ', ' + primaryCity : (suburb || primaryCity || 'Current Location');
+                var _savedLiveName = '';
+                try { _savedLiveName = localStorage.getItem('live_location_name') || ''; } catch (e) {}
+                // Offline / failed lookup: keep the last name that was saved
+                // instead of replacing it with a generic label.
+                var _lookupFailed = !results[0] && !photonData.address;
+                var city = (suburb && primaryCity) ? suburb + ', ' + primaryCity : (suburb || primaryCity || (_lookupFailed && _savedLiveName) || _savedLiveName || 'Current Location');
+                if (_lookupFailed && !_savedLiveName) return;
                 var livePanel = document.getElementById('coords-panel');
                 if (livePanel && localStorage.getItem('input_mode') === 'live') {
-                    try { localStorage.setItem('live_location_name', city); } catch (e) {}
+                    if (!_lookupFailed) { try { localStorage.setItem('live_location_name', city); } catch (e) {} }
                     livePanel.innerHTML = '<span style="color:#4fc3f7; font-size:0.85em; font-weight:700; letter-spacing:1px; cursor:pointer;" onclick="setInputView(\'city\')">📍 ' + escapeHtml(city) + '</span>';
                 }
             }).catch(function() {});
@@ -11406,6 +11440,9 @@
                 if (loadGeneration != null && loadGeneration !== weatherLoadGeneration) return;
                 window._pirateLoadFailed = true;
                 _isOffline = true;
+                _applyOfflineSyncTime();
+                _restoreOfflineTimeZone(requestLat, requestLon);
+                _restoreOutlookSnapshot();
                 // Both live sources unavailable — restore from IndexedDB cache
                 SkyDB.get(SkyDB.S.weather, 'last_conditions').then(function(c) {
                     if (!c) return;
@@ -11445,6 +11482,7 @@
                     if (!h || !h.data || !h.data.length) return;
                     window.pirateHourlyData = h.data;
                     window.pirateTimezoneOffset = h.tzOffset || 0;
+                    if (h.tzOffset != null && !stationTzOffset) stationTzOffset = h.tzOffset * 3600;
                     renderAnalyticsWhenReady();
                     // Do NOT call computeOutdoorScore here — alerts are not restored yet,
                     // so alert-override descriptions (heat advisory, etc.) would be wrong.
@@ -12280,6 +12318,69 @@
         });
         _refreshHourlyMetricValues();
         wrap.style.display = '';
+        _saveOutlookSnapshot();
+    }
+
+    // ── Offline helpers ─────────────────────────────────────────────────
+    // Save the Today/Tonight outlook exactly as shown so offline mode can
+    // show it instead of an empty Minutely Forecast.
+    var _outlookSnapshotTimer = null;
+    function _saveOutlookSnapshot() {
+        if (_isOffline) return;
+        clearTimeout(_outlookSnapshotTimer);
+        _outlookSnapshotTimer = setTimeout(function() {
+            if (_isOffline) return;
+            var g = function(id) { return document.getElementById(id); };
+            var wrap = g('hourly-outlook');
+            if (!wrap || wrap.style.display === 'none') return;
+            try {
+                SkyDB.set(SkyDB.S.weather, 'outlook_snapshot', {
+                    ts: Date.now(),
+                    title: (g('hourly-outlook-title') || {}).innerHTML || '',
+                    summary: (g('hourly-outlook-summary') || {}).innerText || '',
+                    cards: (g('hourly-outlook-cards') || {}).innerHTML || ''
+                });
+            } catch (e) {}
+        }, 1500);
+    }
+    function _restoreOutlookSnapshot() {
+        SkyDB.get(SkyDB.S.weather, 'outlook_snapshot').then(function(o) {
+            if (!o || !_isOffline) return;
+            // A rainy minutely forecast was showing when data was saved.
+            if (window._minuteHasPrecip === true) return;
+            var g = function(id) { return document.getElementById(id); };
+            window._minuteHasPrecip = false;
+            var head = g('minute-heading'); if (head) head.innerText = '';
+            var chart = g('minute-chart-wrap'); if (chart) chart.style.display = 'none';
+            var min = g('minuteSummary'); if (min) min.innerText = '';
+            var t = g('hourly-outlook-title'); if (t) t.innerHTML = o.title || '';
+            var su = g('hourly-outlook-summary'); if (su) su.innerText = o.summary || '';
+            var c = g('hourly-outlook-cards'); if (c) c.innerHTML = o.cards || '';
+            var w = g('hourly-outlook'); if (w) w.style.display = '';
+        }).catch(function() {});
+    }
+    // Offline counter counts from the last real update, not page open.
+    function _applyOfflineSyncTime() {
+        var saved = Number(localStorage.getItem('sm_last_sync'));
+        if (Number.isFinite(saved) && saved > 0) lastSyncTime = new Date(saved);
+        try { updateTimestamp(); } catch (e) {}
+    }
+    // Use the saved named time zone (CST etc.) while offline.
+    function _restoreOfflineTimeZone(rLat, rLon) {
+        try {
+            var key = _stationTimezoneLocationKey(rLat, rLon);
+            var zone = _cachedStationTimeZone(key);
+            if (!zone) {
+                var cached = JSON.parse(localStorage.getItem(STATION_TIME_ZONE_CACHE_KEY) || 'null');
+                zone = cached && _normalizeStationIanaTimeZone(cached.timeZone);
+            }
+            if (!zone) return;
+            stationTimeZone = zone;
+            stationTimeZoneLocationKey = key;
+            stationTimeZoneNameFormatter = null;
+            stationTimeZoneFormatterZone = '';
+            updateStationClock();
+        } catch (e) {}
     }
 
     function renderPirateHourly(hourlyData, timezoneOffset, targetCont) {
@@ -17691,7 +17792,7 @@
             +   '<div style="font-size:0.67em;font-weight:900;text-transform:uppercase;letter-spacing:0.8px;color:#4a5a6a;margin-bottom:7px;">About This Outlook</div>'
             +   '<div style="font-size:0.73em;color:#6b7f92;line-height:1.65;">'
             +     '<b style="color:#7a8fa6;">ERO</b> = WPC Excessive Rainfall Outlook (Days 1\u20133). Marginal \u2192 Slight \u2192 Moderate \u2192 High risk level.<br>'
-            +     '<b style="color:#7a8fa6;">QPF</b> = NWS Quantitative Precipitation Forecast (total ' + (_unitPrefs().precipitation === 'mm' ? 'millimeters' : 'inches') + ' for that period).<br>'
+            +     '<b style="color:#7a8fa6;">QPF</b> = TWC Quantitative Precipitation Forecast (total ' + (_unitPrefs().precipitation === 'mm' ? 'millimeters' : 'inches') + ' for that period).<br>'
             +     'Active NWS flood alerts always take priority over outlooks.'
             +   '</div>'
             + '</div>';
@@ -18041,7 +18142,7 @@
         'Fog / Low Visibility':   { src: '/icons/wu/20.svg' },
         'Fog':                    { src: '/icons/wu/20.svg' },
         'Low Visibility':         { emoji: '\uD83D\uDC41\uFE0F' },
-        'Snow Squall':            { src: '/icons/wu/15.svg' },
+        'Snow Squall':            { src: 'https://skymonitor.app/icons/wu/15.svg' },
         'Dust Storm':             { src: '/icons/other/dust-storm.svg' },
         'Other':                  { emoji: '\uD83D\uDCCC' }
     };
@@ -18406,7 +18507,8 @@
         if (!entry || entry.source !== 'nws' || !entry.layer) return false;
         const props = entry.nwsAlertProperties || {};
         const phenomena = String(props.phenomena || '').toUpperCase();
-        return phenomena === 'TO' || phenomena === 'SV' || phenomena === 'FF';
+        return phenomena === 'TO' || phenomena === 'SV' || phenomena === 'FF' ||
+            phenomena === 'SQ';
     }
 
     function preloadVisibleReportingNwsAlertMetadata() {
@@ -18520,6 +18622,9 @@
             return !!spcWpcOutlookLayer && spcWpcOutlookVisible &&
                 !historicalRadarState.active &&
                 reportingMap.hasLayer(spcWpcOutlookLayer);
+        }
+        if (source === 'road-webcams') {
+            return !!webcamLayer && webcamVisible && reportingMap.hasLayer(webcamLayer);
         }
         if (source === 'skymonitor-reports') return !!userReportLayer && reportingMap.hasLayer(userReportLayer);
         return true;
@@ -18660,6 +18765,7 @@
             if (/\bTORNADO WARNING\b/.test(eventLabel)) phenomena = 'TO';
             else if (/\bSEVERE THUNDERSTORM WARNING\b/.test(eventLabel)) phenomena = 'SV';
             else if (/\bFLASH FLOOD WARNING\b/.test(eventLabel)) phenomena = 'FF';
+            else if (/\bSNOW SQUALL WARNING\b/.test(eventLabel)) phenomena = 'SQ';
         }
 
         // Impact badges are driven only by structured NWS CAP/IEM threat-tag
@@ -18692,6 +18798,15 @@
         }
         var flashFloodThreat = parameterValue('flashFloodDamageThreat') ||
             parameterValue('floodtag_damage');
+        // Snow Squall Warnings carry the official impact tag as CAP
+        // `snowSquallImpact`, IEM `squalltag`, or the standardized product
+        // footer line "SNOW SQUALL IMPACT...SIGNIFICANT".
+        var snowSquallImpact = parameterValue('snowSquallImpact') ||
+            parameterValue('squalltag');
+        var isSignificantSnowSquall = phenomena === 'SQ' &&
+            (/\bSIGNIFICANT\b/.test(snowSquallImpact) ||
+                /\bSNOW\s+SQUALL\s+IMPACT\s*\.{2,}\s*SIGNIFICANT\b/
+                    .test(nwsText));
         var isEmergencyFlag = ['TRUE', '1', 'YES'].indexOf(
             parameterValue('is_emergency')
         ) !== -1;
@@ -18751,6 +18866,10 @@
                 // threshold; show one emergency badge, not two competing tags.
             } else if (flashFloodThreat === 'CONSIDERABLE') {
                 tags.push({ label: 'Considerable', kind: 'considerable' });
+            }
+        } else if (phenomena === 'SQ') {
+            if (isSignificantSnowSquall) {
+                tags.push({ label: 'Significant', kind: 'significant' });
             }
         }
         return {
@@ -18970,12 +19089,14 @@
     function updateReportingPopupEntry(entry, detail) {
         entry.detail = detail;
         const detailEl = document.getElementById(reportingPopupEntryIdFor(entry) + '-detail');
-        if (detailEl) detailEl.innerHTML = detail;
+        if (detailEl && detailEl.innerHTML !== detail) detailEl.innerHTML = detail;
     }
 
     function updateReportingPopupMetaEntry(entry) {
         const metaEl = document.getElementById(reportingPopupEntryIdFor(entry) + '-meta');
-        if (metaEl) metaEl.innerHTML = entry && entry.meta || '';
+        if (metaEl && metaEl.innerHTML !== (entry && entry.meta || '')) {
+            metaEl.innerHTML = entry && entry.meta || '';
+        }
     }
 
     function reportingPopupWidthForMap(mapWidth) {
@@ -18994,6 +19115,117 @@
             '--reporting-popup-width',
             normalReportingPopupWidth + 'px'
         );
+    }
+
+    // Keep open cards bound to the latest map entries, not a stale clicked copy.
+    function reportingPopupLiveProperties(entry) {
+        return entry.customAlertProperties || entry.nwsAlertProperties ||
+            entry._allOfficialAlertProperties || entry.alertProperties || {};
+    }
+
+    function reportingPopupSameItem(a, b) {
+        if (a === b) return true;
+        if (!a || !b || a.source !== b.source) return false;
+        if (a.popupKey && a.popupKey === b.popupKey) return true;
+        if (a.customAlertKey && a.customAlertKey === b.customAlertKey) return true;
+        if (a.customAlertIds && b.customAlertIds && a.customAlertIds.some(function(id) {
+            return b.customAlertIds.indexOf(id) !== -1;
+        })) return true;
+        const ap = reportingPopupLiveProperties(a);
+        const bp = reportingPopupLiveProperties(b);
+        const aid = ap.id || ap['@id'] || ap.feature_id;
+        const bid = bp.id || bp['@id'] || bp.feature_id;
+        if (aid && bid) return String(aid) === String(bid);
+        // IEM warning keys may change when an expiration is extended.
+        return !!ap.eventid && !!bp.eventid &&
+            String(ap.eventid) === String(bp.eventid) &&
+            String(ap.wfo || '') === String(bp.wfo || '') &&
+            String(ap.phenomena || '') === String(bp.phenomena || '') &&
+            String(ap.significance || '') === String(bp.significance || '');
+    }
+
+    function reportingPopupEntryHasEnded(entry, nowMs) {
+        // Archive cards describe a past frame and must not expire against now.
+        if (entry.archived || historicalRadarState.active) return false;
+        const props = reportingPopupLiveProperties(entry);
+        const status = String(props.status_en || props.status || props.state || '')
+            .trim().toLowerCase();
+        // NWS "EXP" means "will expire at the stated time"; the end-time
+        // checks below decide when such a warning has really ended.
+        const nwsWillExpire = entry.source === 'nws' && status === 'exp';
+        if ((!nwsWillExpire &&
+            ['ended', 'expired', 'cancelled', 'canceled', 'cancel', 'can', 'exp',
+            'inactive', 'closed', 'withdrawn', 'superseded', 'upg'].includes(status)) ||
+            String(props.messageType || '').toLowerCase() === 'cancel' ||
+            props.active === false || props.is_active === false ||
+            props.replacedBy || props.replacedAt) return true;
+        if (entry.source === 'custom-skymonitor' &&
+            !isCustomAlertCurrentlyActive(props)) return true;
+        if (entry.source === 'nws' && isInactiveNwsAlertProperties(props, nowMs)) return true;
+        const expiry = entry.expires || allOfficialAlertExpiryValue(
+            props, entry.source === 'environment-canada' ? 'CA' : 'US'
+        );
+        const endDate = parseReportDate(expiry);
+        return !!endDate && endDate.getTime() <= nowMs;
+    }
+
+    function prepareReportingPopupLiveTiming(entry) {
+        if (typeof entry.refreshPopupTiming === 'function') return;
+        if (!['nws', 'environment-canada', 'custom-skymonitor'].includes(entry.source)) return;
+        const prefix = String(entry.meta || '').split(/\s*·\s*(?:Starts in|Expires|Expired)\b/i)[0];
+        entry.refreshPopupTiming = function(nowMs) {
+            if (this.archived || historicalRadarState.active) return;
+            const props = reportingPopupLiveProperties(this);
+            if (this.source === 'custom-skymonitor') {
+                const timing = formatCustomSkyAlertTiming(props);
+                this.meta = prefix + (timing ? ' · ' + escapeHtml(timing) : '');
+            } else {
+                this.meta = allOfficialAlertPopupMeta(props,
+                    this.source === 'environment-canada' ? 'CA' : 'US', nowMs);
+            }
+            updateReportingPopupMetaEntry(this);
+        };
+    }
+
+    function reconcileOpenReportingPopupEntries(entries, nowMs, latlng) {
+        const current = [];
+        entries.forEach(function(previous) {
+            let latest = reportingPopupEntries.find(function(candidate) {
+                return reportingPopupSameItem(previous, candidate);
+            });
+            // SPC MD replacements may still be loading their official text;
+            // retain the old card while its old outline is still on the map.
+            if (!latest && previous.layer && reportingMap &&
+                reportingMap.hasLayer(previous.layer)) latest = previous;
+            if (!latest || !reportingPopupSourceIsVisible(latest.source) ||
+                (latest.archived && !previous.archived && !historicalRadarState.active) ||
+                reportingPopupEntryHasEnded(latest, nowMs)) {
+                const card = previous._popupId && document.getElementById(previous._popupId);
+                if (card) card.remove();
+                return;
+            }
+            if (latest !== previous) {
+                latest._popupId = reportingPopupEntryIdFor(previous);
+                if (latest.loadDetails && !latest._detailsLoaded) {
+                    latest._detailsLoaded = true;
+                    latest.loadDetails(latlng).then(function(detail) {
+                        if (detail) updateReportingPopupEntry(latest, detail);
+                        else latest._detailsLoaded = false;
+                    }).catch(function() { latest._detailsLoaded = false; });
+                }
+                const title = document.getElementById(latest._popupId + '-title');
+                if (title) title.innerHTML = reportingPopupTitleHtml(latest);
+                const card = document.getElementById(latest._popupId);
+                if (card) card.style.borderLeftColor = latest.color || '#4fc3f7';
+                updateReportingPopupMetaEntry(latest);
+                if (latest.detail && !/Loading.*details/i.test(latest.detail)) {
+                    updateReportingPopupEntry(latest, latest.detail);
+                }
+            }
+            current.push(latest);
+        });
+        entries.splice(0, entries.length, ...current);
+        return entries.length > 0;
     }
 
     function openReportingPopup(sourceEntry, latlng, autoOpenEntry) {
@@ -19053,8 +19285,21 @@
             clearInterval(reportingPopupTimingRefreshTimer);
             reportingPopupTimingRefreshTimer = null;
         }
+        let popupEntryCount = nearby.length;
         const refreshPopupTimings = function() {
             const nowMs = Date.now();
+            if (!reconcileOpenReportingPopupEntries(nearby, nowMs, latlng)) {
+                reportingMap.closePopup(popup);
+                return;
+            }
+            const shell = popup.getElement && popup.getElement();
+            const header = shell && shell.querySelector('.reporting-popup-header');
+            if (header && popupEntryCount !== nearby.length) {
+                popupEntryCount = nearby.length;
+                const summary = document.createElement('div');
+                summary.innerHTML = buildReportingPopup(nearby, null, false);
+                header.textContent = summary.querySelector('.reporting-popup-header').textContent;
+            }
             nearby.forEach(function(entry) {
                 if (typeof entry.refreshPopupTiming === 'function') {
                     entry.refreshPopupTiming(nowMs);
@@ -19069,14 +19314,14 @@
                 }
             });
         };
-        refreshPopupTimings();
-        reportingPopupTimingRefreshTimer = setInterval(refreshPopupTimings, 15000);
+        reportingPopupTimingRefreshTimer = setInterval(refreshPopupTimings, 1000);
         reportingMap.once('popupclose', function() {
             if (reportingPopupTimingRefreshTimer) {
                 clearInterval(reportingPopupTimingRefreshTimer);
                 reportingPopupTimingRefreshTimer = null;
             }
         });
+        refreshPopupTimings();
         nearby.forEach(function(entry) {
             if (typeof entry.loadDetails === 'function' && !entry._detailsLoaded) {
                 entry._detailsLoaded = true;
@@ -19199,6 +19444,7 @@
     window.openCustomSkyMDFromRisk = openCustomSkyMDFromRisk;
 
     function registerReportingPopup(layer, entry) {
+        prepareReportingPopupLiveTiming(entry);
         entry.layer = layer;
         reportingPopupEntries.push(entry);
         layer.on('click', function(e) {
@@ -19780,6 +20026,14 @@
     }
 
     let lsrVisible = localStorage.getItem('report_lsr_on') === '1';
+    // Road webcams (still images). Default off; Wyoming (WYDOT) only for now.
+    let webcamLayer = null;
+    let webcamVisible = localStorage.getItem('report_webcams_on') === '1';
+    let webcamData = null;
+    let webcamLoadedAt = 0;
+    let webcamLoading = false;
+    let webcamRefreshTimer = null;
+    const WEBCAM_REFRESH_MS = 15 * 60 * 1000;
     // Default off unless the user explicitly opted in. The U.S.-only note is
     // informational and never changes this saved preference.
     let spcWpcMdsVisible = localStorage.getItem('report_spc_wpc_mds_on') === '1';
@@ -19899,6 +20153,7 @@
                     !historicalRadarState.active
             },
             { layer: lsrLayer, visible: lsrVisible },
+            { layer: webcamLayer, visible: webcamVisible },
             { layer: customSkyAlertLayer, visible: customSkyAlertsVisible },
             {
                 layer: spcWpcMdsLayer,
@@ -20157,6 +20412,12 @@
                  }
              }
               singleSiteRadarSites = nextSites;
+             // Radar site buttons sit above the full-map report canvases
+             // (z 620/640) so those layers can't swallow their clicks.
+             if (!reportingMap.getPane('single-site-radar-sites')) {
+                 const sitePane = reportingMap.createPane('single-site-radar-sites');
+                 sitePane.style.zIndex = '645';
+             }
              singleSiteRadarSites.forEach(function(site) {
                  const siteId = String(site.id || '').toUpperCase();
                  const displayId = _iemRadarDisplayId(site);
@@ -20164,7 +20425,8 @@
                      icon: _singleSiteRadarMarkerIcon(site, !!reportingRadarSite &&
                          String(reportingRadarSite.id || '').toUpperCase() === siteId),
                      keyboard: true,
-                     title: displayId
+                     title: displayId,
+                     pane: 'single-site-radar-sites'
                  });
                  marker.bindTooltip(displayId + (site.name ? ' \u00B7 ' + site.name : ''), {
                      direction: 'top',
@@ -20286,6 +20548,77 @@
         }
     }
 
+    // ---- Road webcams overlay ----
+    function toggleRoadWebcams() {
+        const cb = document.getElementById('webcam-toggle-cb');
+        if (!webcamLayer || !reportingMap) { if (cb) cb.checked = webcamVisible; return; }
+        webcamVisible = cb ? cb.checked : !webcamVisible;
+        if (cb) cb.checked = webcamVisible;
+        localStorage.setItem('report_webcams_on', webcamVisible ? '1' : '0');
+        syncReportingMapLayers();
+        if (webcamVisible) loadRoadWebcams(false);
+    }
+
+    function renderRoadWebcams() {
+        const L_ref = window.L;
+        if (!webcamLayer || !L_ref || !webcamData) return;
+        webcamLayer.clearLayers();
+        removeReportingPopupEntries('road-webcams');
+        const icon = L_ref.divIcon({
+            className: 'road-webcam-icon',
+            html: '<div class="road-webcam-dot">&#128247;</div>',
+            iconSize: [22, 22],
+            iconAnchor: [11, 11]
+        });
+        webcamData.forEach(function(cam) {
+            const la = Number(cam.lat), lo = Number(cam.lon);
+            if (!isFinite(la) || !isFinite(lo) || !Array.isArray(cam.images) || !cam.images.length) return;
+            const marker = L_ref.marker([la, lo], {
+                pane: 'road-webcams',
+                icon: icon,
+                keyboard: false,
+                title: cam.name || 'Road webcam'
+            }).addTo(webcamLayer);
+            const shots = cam.images.map(function(img) {
+                if (!img || !/^https:\/\//i.test(String(img.url || ''))) return '';
+                return '<div class="road-webcam-shot">'
+                    + (img.label ? '<span>' + escapeHtml(img.label) + '</span>' : '')
+                    + '<a href="' + escapeHtml(img.url) + '" target="_blank" rel="noopener noreferrer">'
+                    + '<img loading="lazy" referrerpolicy="no-referrer" alt="' + escapeHtml(img.label || cam.name || 'Road webcam') + '"'
+                    + ' src="' + escapeHtml(img.url) + '"'
+                    + ' onerror="this.style.display=\'none\'; this.parentNode.insertAdjacentHTML(\'afterend\', \'&lt;span&gt;Image unavailable&lt;/span&gt;\');">'
+                    + '</a></div>';
+            }).join('');
+            registerReportingPopup(marker, {
+                source: 'road-webcams',
+                popupNoun: 'webcam',
+                color: '#4fc3f7',
+                popupKey: ['webcam', cam.state || '', cam.id || '', la, lo].join('|'),
+                title: '&#128247; ' + escapeHtml(cam.name || 'Road webcam'),
+                meta: escapeHtml((cam.source || 'DOT') + ' \u00B7 ' + cam.images.length + ' image' + (cam.images.length === 1 ? '' : 's')),
+                detail: shots || '<span style="opacity:0.7;">No images available</span>'
+            });
+        });
+    }
+
+    function loadRoadWebcams(force) {
+        if (!webcamLayer || !webcamVisible || webcamLoading) return;
+        if (!force && webcamData && Date.now() - webcamLoadedAt < WEBCAM_REFRESH_MS) {
+            if (!webcamLayer.getLayers().length) renderRoadWebcams();
+            return;
+        }
+        webcamLoading = true;
+        fetchMapReportsJson(WEATHER_WORKER_URL + '/api/weather/webcams', 20000)
+            .then(function(payload) {
+                const cams = payload && Array.isArray(payload.cameras) ? payload.cameras : null;
+                if (!cams) return; // keep whatever is already drawn
+                webcamData = cams;
+                webcamLoadedAt = Date.now();
+                renderRoadWebcams();
+            })
+            .finally(function() { webcamLoading = false; });
+    }
+
     // ---- SPC/WPC Outlooks overlay ----
     let spcWpcOutlookLayer = null;
     let spcWpcOutlookVisible = localStorage.getItem('report_spc_wpc_outlooks_on') === '1';
@@ -20298,8 +20631,14 @@
     const SPC_WPC_OUTLOOK_REFRESH_MS = 10 * 60 * 1000;
     const SPC_WPC_OUTLOOK_LABELS = {
         'spc:cat': 'Categorical', 'spc:torn': 'Tornado', 'spc:wind': 'Wind', 'spc:hail': 'Hail',
-        'spc:prob': 'Severe Probability', 'wpc:ero': 'Excessive Rainfall'
+        'spc:prob': 'Severe Probability', 'wpc:ero': 'Excessive Rainfall',
+        'cpc:temp': 'Temperature', 'cpc:precip': 'Precipitation'
     };
+    // CPC has periods instead of days; the day slots 1-5 stand for these.
+    const CPC_OUTLOOK_PERIODS = ['610', '814', 'wk34', '1mo', '3mo'];
+    const CPC_OUTLOOK_PERIOD_LABELS = ['6-10 Day', '8-14 Day', 'Week 3-4', '1 Month', '3 Month'];
+    function spcWpcOutlookIsCpc(product) { return String(product || '').indexOf('cpc:') === 0; }
+    function spcWpcOutlookProvider(center) { return String(center || 'spc').toUpperCase(); }
 
     // Which products each outlook day offers. Tornado, Wind and Hail (and
     // their CIG intensity layers) exist only for SPC Days 1-2.
@@ -20310,6 +20649,7 @@
                 return day <= 2;
             case 'spc:prob': return day >= 3;
             case 'wpc:ero': return day <= 5;
+            case 'cpc:temp': case 'cpc:precip': return day <= 5;
         }
         return false;
     }
@@ -20320,7 +20660,8 @@
         return day <= 3 ? 'spc:cat' : 'spc:prob';
     }
 
-    function spcWpcOutlookDayLabel(day) {
+    function spcWpcOutlookDayLabel(day, product) {
+        if (spcWpcOutlookIsCpc(product)) return CPC_OUTLOOK_PERIOD_LABELS[day - 1] || '';
         if (day === 1) return 'Today';
         if (day === 2) return 'Tomorrow';
         return 'Day ' + day;
@@ -20332,6 +20673,7 @@
             case 'spc:torn': case 'spc:wind': case 'spc:hail': return [1, 2];
             case 'spc:prob': return [3, 8];
             case 'wpc:ero': return [1, 5];
+            case 'cpc:temp': case 'cpc:precip': return [1, 5];
         }
         return [1, 1];
     }
@@ -20341,8 +20683,10 @@
     // A day heading is a line holding nothing but "Day 3" or "Day 4 and Day 5";
     // sentences that merely wrap onto a line starting "day 3/Wednesday..." or
     // "Day 4 ERO outlook" belong to the discussion and must not end it.
-    function cleanSpcWpcOutlookDiscussion(text, day) {
+    function cleanSpcWpcOutlookDiscussion(text, day, center) {
         let t = String(text || '').replace(/\r\n?/g, '\n');
+        // CPC text arrives already cut down to the selected period.
+        if (center === 'cpc') return t.trim();
         // WPC ends its page with "Day N threat area: www.wpc..." link lines.
         t = t.replace(/^[ \t]*Day[ \t]+\d+[ \t]+threat area:.*$/gim, '');
         if (!t.trim()) return '';
@@ -20459,9 +20803,12 @@
         const panel = document.getElementById('outlook-discussion-panel');
         const d = spcWpcOutlookDiscussion;
         if (!panel || !d) return;
-        document.getElementById('outlook-discussion-title').textContent = d.title;
-        document.getElementById('outlook-discussion-text').textContent =
-            reflowSpcWpcOutlookDiscussion(d.text) || 'The official discussion text is unavailable right now.';
+        const titleEl = document.getElementById('outlook-discussion-title');
+        const textEl = document.getElementById('outlook-discussion-text');
+        const bodyText = reflowSpcWpcOutlookDiscussion(d.text) || 'The official discussion text is unavailable right now.';
+        // Only touch the DOM when something changed, so a refresh keeps the scroll position.
+        if (titleEl.textContent !== d.title) titleEl.textContent = d.title;
+        if (textEl.textContent !== bodyText) textEl.textContent = bodyText;
         panel.classList.add('is-open');
         document.getElementById('outlook-bar').classList.add('has-panel');
         syncSpcWpcOutlookBarHeight();
@@ -20505,8 +20852,10 @@
             for (let d = range[0]; d <= range[1]; d++) {
                 html += '<button type="button" role="tab" aria-selected="' + (d === spcWpcOutlookDay) + '"'
                     + ' class="' + (d === spcWpcOutlookDay ? 'is-active' : '') + '"'
-                    + ' title="Day ' + d + '" onclick="setSpcWpcOutlookDay(' + d + ')">'
-                    + escapeHtml(spcWpcOutlookDayLabel(d)) + '</button>';
+                    + ' title="' + (spcWpcOutlookIsCpc(spcWpcOutlookProduct)
+                        ? escapeHtml(CPC_OUTLOOK_PERIOD_LABELS[d - 1]) : 'Day ' + d)
+                    + '" onclick="setSpcWpcOutlookDay(' + d + ')">'
+                    + escapeHtml(spcWpcOutlookDayLabel(d, spcWpcOutlookProduct)) + '</button>';
             }
             tabs.innerHTML = html;
         }
@@ -20543,6 +20892,8 @@
 
     function setSpcWpcOutlookProduct(value) {
         if (!SPC_WPC_OUTLOOK_LABELS[value]) return;
+        // Day slots mean different things for CPC, so start from the first one.
+        if (spcWpcOutlookIsCpc(value) !== spcWpcOutlookIsCpc(spcWpcOutlookProduct)) spcWpcOutlookDay = 1;
         spcWpcOutlookProduct = value;
         if (!spcWpcOutlookProductAvailable(value, spcWpcOutlookDay)) {
             const range = spcWpcOutlookDayRange(value);
@@ -20564,6 +20915,70 @@
         });
     }
 
+    // Tapping the SPC/WPC outlook image on the home card opens the live
+    // reporting map on that same outlook and day instead of the NOAA image.
+    let spcWpcOutlookZoomPending = false;
+    function openOutlookOnLiveMap(event) {
+        if (activeOutlookCenter !== 'spc' && activeOutlookCenter !== 'wpc' && activeOutlookCenter !== 'cpc') return true;
+        if (_isOffline) return true;
+        let product, day;
+        if (activeOutlookCenter === 'cpc') {
+            const slot = CPC_OUTLOOK_PERIODS.indexOf(cpcPeriod);
+            if (slot === -1) return true;
+            product = cpcMetric === 'precip' ? 'cpc:precip' : 'cpc:temp';
+            day = slot + 1;
+        } else {
+            product = activeOutlookCenter === 'wpc' ? 'wpc:ero' : 'spc:cat';
+            const range = spcWpcOutlookDayRange(product);
+            day = Math.max(range[0], Math.min(range[1], parseInt(activeSPCDay, 10) || 1));
+        }
+        if (event) event.preventDefault();
+        spcWpcOutlookVisible = true;
+        spcWpcOutlookProduct = product;
+        spcWpcOutlookDay = day;
+        localStorage.setItem('report_spc_wpc_outlooks_on', '1');
+        localStorage.setItem('report_spc_wpc_outlook_product', product);
+        localStorage.setItem('report_spc_wpc_outlook_day', String(day));
+        spcWpcOutlookZoomPending = true;
+        openRadarRoute();
+        syncSpcWpcOutlookControls();
+        // If the map is not built yet, its setup loads the outlook itself.
+        if (reportingMap) {
+            syncReportingMapLayers();
+            loadSpcWpcOutlookOnMap();
+        }
+        return false;
+    }
+
+    // Brings the drawn risk areas into view, unless they already fill a
+    // reasonable share of the screen.
+    function zoomToSpcWpcOutlookRisk() {
+        if (!reportingMap || !spcWpcOutlookLayer || !window.L) return;
+        if (spcWpcOutlookIsCpc(spcWpcOutlookProduct)) {
+            // CPC covers the whole country: show the lower 48, unless the
+            // user's own location is Alaska or Hawaii.
+            if (_isAlaskaOrHawaiiLocation()) return;
+            reportingMap.invalidateSize({ pan: false, animate: false });
+            reportingMap.fitBounds([[24.3, -125], [49.6, -66.5]], { padding: [10, 10] });
+            return;
+        }
+        let bounds = null;
+        spcWpcOutlookLayer.eachLayer(function(layer) {
+            if (!layer.getBounds) return;
+            const b = layer.getBounds();
+            if (!b || !b.isValid()) return;
+            if (bounds) bounds.extend(b); else bounds = window.L.latLngBounds(b.getSouthWest(), b.getNorthEast());
+        });
+        if (!bounds || !bounds.isValid()) return;
+        reportingMap.invalidateSize({ pan: false, animate: false });
+        const view = reportingMap.getBounds();
+        const viewW = view.getEast() - view.getWest(), viewH = view.getNorth() - view.getSouth();
+        const riskW = bounds.getEast() - bounds.getWest(), riskH = bounds.getNorth() - bounds.getSouth();
+        const bigEnough = viewW > 0 && viewH > 0 && (riskW / viewW >= 0.3 || riskH / viewH >= 0.3);
+        if (view.contains(bounds) && bigEnough) return;
+        reportingMap.fitBounds(bounds, { padding: [40, 40], maxZoom: 8 });
+    }
+
     async function loadSpcWpcOutlookOnMap() {
         clearTimeout(spcWpcOutlookRefreshTimer);
         if (!spcWpcOutlookVisible || !reportingMap || !spcWpcOutlookLayer ||
@@ -20571,11 +20986,18 @@
         const generation = ++spcWpcOutlookGeneration;
         const parts = spcWpcOutlookProduct.split(':');
         const center = parts[0], type = parts[1], day = spcWpcOutlookDay;
-        setSpcWpcOutlookStatus('Loading\u2026', null);
+        // A background refresh of the day/product already on screen must not
+        // close the discussion the user is reading; only a new view resets it.
+        const refreshingSameView = function() {
+            return !!spcWpcOutlookDiscussion &&
+                spcWpcOutlookDiscussionKey === spcWpcOutlookProduct + '|' + spcWpcOutlookDay;
+        };
+        if (!refreshingSameView()) setSpcWpcOutlookStatus('Loading\u2026', null);
         try {
             const fetchType = async function(t) {
                 const url = WEATHER_WORKER_URL + '/api/weather/outlook?center=' + center +
-                    '&day=' + day + '&type=' + t;
+                    '&day=' + day + '&type=' + t +
+                    (center === 'cpc' ? '&period=' + CPC_OUTLOOK_PERIODS[day - 1] : '');
                 const response = await _weatherFetchRetry(url, { cache: 'no-store' });
                 if (!response.ok) throw new Error('Outlook ' + response.status);
                 return response.json();
@@ -20589,16 +21011,23 @@
             const data = results[0];
             if (generation !== spcWpcOutlookGeneration || !spcWpcOutlookVisible) return;
             const drawn = renderSpcWpcOutlook(data, center, type, day, results[1]);
+            if (spcWpcOutlookZoomPending) {
+                spcWpcOutlookZoomPending = false;
+                if (drawn) zoomToSpcWpcOutlookRisk();
+            }
             if (drawn) setSpcWpcOutlookStatus('', null);
             else setSpcWpcOutlookStatus('No risk areas', {
-                title: (center === 'wpc' ? 'WPC' : 'SPC') + ' Day ' + day + ' \u2013 ' +
-                    (SPC_WPC_OUTLOOK_LABELS[center + ':' + type] || 'Outlook') + ' discussion',
-                text: cleanSpcWpcOutlookDiscussion(data && data.discussionText, day)
+                title: center === 'cpc'
+                    ? 'CPC ' + CPC_OUTLOOK_PERIOD_LABELS[day - 1] + ' Discussion'
+                    : spcWpcOutlookProvider(center) + ' Day ' + day + ' Discussion',
+                text: cleanSpcWpcOutlookDiscussion(data && data.discussionText, day, center)
             });
         } catch (error) {
             if (generation !== spcWpcOutlookGeneration) return;
+            spcWpcOutlookZoomPending = false;
             console.warn('[SkyMonitor] SPC/WPC outlook failed:', error);
-            setSpcWpcOutlookStatus('Unavailable', null);
+            // Keep the discussion already shown if only a refresh failed.
+            if (!refreshingSameView()) setSpcWpcOutlookStatus('Unavailable', null);
         }
         if (generation === spcWpcOutlookGeneration && spcWpcOutlookVisible) {
             spcWpcOutlookRefreshTimer = setTimeout(loadSpcWpcOutlookOnMap, SPC_WPC_OUTLOOK_REFRESH_MS);
@@ -20609,9 +21038,10 @@
         const L_ref = window.L;
         spcWpcOutlookLayer.clearLayers();
         removeReportingPopupEntries('spc-wpc-outlooks');
-        const provider = center === 'wpc' ? 'WPC' : 'SPC';
+        const provider = spcWpcOutlookProvider(center);
+        const isCpc = center === 'cpc';
         const productName = SPC_WPC_OUTLOOK_LABELS[center + ':' + type] || 'Outlook';
-        const discussionText = cleanSpcWpcOutlookDiscussion(data && data.discussionText, day);
+        const discussionText = cleanSpcWpcOutlookDiscussion(data && data.discussionText, day, center);
         const allFeatures = (data && data.features || []).filter(spcWpcOutlookFeatureCurrent)
             .map(function(f) { return { f: f, cig: false }; })
             .concat((cigData && cigData.features || []).filter(spcWpcOutlookFeatureCurrent)
@@ -20629,11 +21059,12 @@
                     return {
                         pane: 'spc-wpc-outlooks',
                         color: stroke,
-                        weight: isCig ? 2.4 : 1.8,
-                        opacity: 0.95,
+                        weight: isCig ? 2.4 : (isCpc ? 0.6 : 1.8),
+                        opacity: isCpc ? 0.7 : 0.95,
                         dashArray: isCig ? '6 4' : null,
                         fillColor: fill,
-                        fillOpacity: isCig ? 0.12 : 0.28
+                        fillOpacity: isCig ? 0.12
+                            : (typeof props.fillOpacity === 'number' ? props.fillOpacity : 0.28)
                     };
                 }
             });
@@ -20642,7 +21073,7 @@
             if (!isCig) drawn++;
             const riskLabel = (center === 'wpc' && wpcOutlookRiskLabel(props)) ||
                 props.LABEL2 || props.LABEL || productName;
-            const title = provider + ' Day ' + day + ' \u2013 ' + riskLabel;
+            const title = riskLabel;
             const entry = {
                 source: 'spc-wpc-outlooks',
                 isPolygon: true,
@@ -20650,9 +21081,16 @@
                 color: stroke,
                 popupKey: 'outlook:' + center + ':' + type + ':' + day + ':' + index,
                 title: escapeHtml(title),
-                meta: escapeHtml(provider + ' \u00B7 ' + productName +
-                    (props.EXPIRE_ISO ? ' \u00B7 until ' + formatReportTime(props.EXPIRE_ISO) : '')),
-                detail: reportingPopupDetailRows([
+                meta: escapeHtml(provider + ' \u00B7 ' +
+                    (isCpc ? CPC_OUTLOOK_PERIOD_LABELS[day - 1] : 'Day ' + day)),
+                detail: reportingPopupDetailRows(isCpc ? [
+                    ['Chance', props.PROBABILITY],
+                    ['Issued', props.ISSUE_ISO ? new Date(props.ISSUE_ISO).toLocaleDateString(undefined,
+                        { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' }) : ''],
+                    ['Valid', props.VALID_TEXT],
+                    ['Discussion text', discussionText ||
+                        'The official discussion text is unavailable right now.']
+                ] : [
                     ['Issued', formatReportTime(props.ISSUE_ISO)],
                     ['Valid', formatReportTime(props.VALID_ISO)],
                     ['Expires', formatReportTime(props.EXPIRE_ISO)],
@@ -21439,11 +21877,30 @@
             );
         } catch (error) {}
         renderAllAlertsSettingsList();
+        // The Canada switch also governs the short-fused Canadian polygons.
+        if (country === 'CA') {
+            if (enabled) loadReportingMapData();
+            else removeShortFusedCanadaAlertPolygons();
+        }
         renderAllOfficialAlertsOnMap().catch(function(error) {
             console.warn('[SkyMonitor] Official alert map render failed:', error);
         });
     }
     window.setAllOfficialAlertCountryEnabled = setAllOfficialAlertCountryEnabled;
+
+    function removeShortFusedCanadaAlertPolygons() {
+        const isShortFusedCanada = function(entry) {
+            return entry.source === 'environment-canada' && !entry.isAllOfficialAlert;
+        };
+        reportingPopupEntries.filter(isShortFusedCanada).forEach(function(entry) {
+            if (entry.layer && alertPolygonLayer && alertPolygonLayer.hasLayer(entry.layer)) {
+                alertPolygonLayer.removeLayer(entry.layer);
+            }
+        });
+        reportingPopupEntries = reportingPopupEntries.filter(function(entry) {
+            return !isShortFusedCanada(entry);
+        });
+    }
 
     function setAllOfficialAlertTypePreference(country, eventName, enabled) {
         const key = String(eventName || '').toLowerCase();
@@ -21671,22 +22128,28 @@
         const props = properties || {};
         const now = isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
         if (String(props.messageType || '').toLowerCase() === 'cancel') return true;
+        // An EXP ("will expire at ...") statement is issued shortly before
+        // the end time. The warning stays in effect until that time, so EXP
+        // alone only counts as ended once the stated end has passed.
+        const endValue = props.ends || props.expire || props.polygon_end || props.expires;
+        const endMs = endValue ? new Date(endValue).getTime() : NaN;
+        const stillRunning = isFinite(endMs) && endMs > now;
         const status = String(props.status || '').trim().toUpperCase();
-        if (status === 'CAN' || status === 'EXP' || status === 'UPG' ||
+        if (status === 'CAN' || status === 'UPG' ||
             status === 'CANCEL' || status === 'CANCELLED' || status === 'CANCELED') return true;
+        if (status === 'EXP' && !stillRunning) return true;
         if (props.replacedBy || props.replacedAt) return true;
         const params = props.parameters || {};
         const vtec = (Array.isArray(params.VTEC) ? params.VTEC : [params.VTEC])
             .map(function(v) { return String(v || '').toUpperCase(); })
             .filter(function(v) { return /\/[OTEX]\.[A-Z]{3}\./.test(v); });
         if (vtec.length && vtec.every(function(v) {
+            return /\/[OTEX]\.(?:CAN|UPG)\./.test(v);
+        })) return true;
+        if (vtec.length && !stillRunning && vtec.every(function(v) {
             return /\/[OTEX]\.(?:CAN|EXP|UPG)\./.test(v);
         })) return true;
-        const endValue = props.ends || props.expire || props.polygon_end || props.expires;
-        if (endValue) {
-            const endMs = new Date(endValue).getTime();
-            if (isFinite(endMs) && endMs <= now) return true;
-        }
+        if (isFinite(endMs) && endMs <= now) return true;
         return false;
     }
 
@@ -25161,6 +25624,8 @@
                   ], '') || (feature.id != null ? String(feature.id) : '');
                 registerReportingPopup(polygon, {
                     source: 'custom-skymonitor',
+                    customAlertProperties: props,
+                    expires: expires,
                     isPolygon: true,
                      popupKey: alertId || (isMd ? customSkyMDKey(feature) : '') ||
                          alertIdentifiers.join('|'),
@@ -28519,6 +28984,9 @@
         // dots on Canvas to avoid maintaining a separate SVG node per report.
         const lsrReportPane = reportingMap.createPane('lsr-reports');
         lsrReportPane.style.zIndex = 620;
+        // Webcam dots sit above storm report dots, below SkyMonitor reports.
+        const roadWebcamPane = reportingMap.createPane('road-webcams');
+        roadWebcamPane.style.zIndex = 630;
         reportingLsrCanvasRenderer = typeof L_ref.canvas === 'function'
             ? L_ref.canvas({ pane: 'lsr-reports', padding: 0.5 })
             : null;
@@ -28574,6 +29042,7 @@
         spcWpcMdsLayer = L_ref.layerGroup();
         spcWpcOutlookLayer = L_ref.layerGroup();
         lsrLayer = L_ref.layerGroup().addTo(reportingMap);
+        webcamLayer = L_ref.layerGroup();
 
         // Restore saved toggle state — sync iOS toggle checkboxes
         const _allOfficialAlertsCb = document.getElementById('show-all-alerts-cb');
@@ -28601,6 +29070,16 @@
         if (!lsrVisible) {
             reportingMap.removeLayer(lsrLayer);
         }
+        const _webcamCb = document.getElementById('webcam-toggle-cb');
+        if (_webcamCb) _webcamCb.checked = webcamVisible;
+        if (webcamVisible) {
+            webcamLayer.addTo(reportingMap);
+            loadRoadWebcams(false);
+        }
+        if (webcamRefreshTimer) clearInterval(webcamRefreshTimer);
+        webcamRefreshTimer = setInterval(function() {
+            if (webcamVisible && !document.hidden) loadRoadWebcams(true);
+        }, WEBCAM_REFRESH_MS);
         const _spcWpcMdsCb = document.getElementById('spc-wpc-md-toggle-cb');
         if (_spcWpcMdsCb) _spcWpcMdsCb.checked = spcWpcMdsVisible;
         updateSpcWpcMdsSettingVisibility();
@@ -29101,7 +29580,7 @@
                 cache: 'no-store',
                 headers: { 'Accept': 'application/geo+json' }
             });
-            if (!response.ok) return [];
+            if (!response.ok) return null;
             const payload = await response.json();
             const out = [];
             (payload.features || []).forEach(function(feature) {
@@ -29135,7 +29614,7 @@
             return out;
         } catch (error) {
             console.warn('[SkyMonitor] NWS API warning fallback failed:', error);
-            return [];
+            return null;
         }
     }
 
@@ -29437,197 +29916,54 @@
         _finishHistoricalRadarLoading(loadToken);
     }
 
-    async function loadReportingMapData() {
-        if (reportingDataLoadInFlight) {
-            reportingDataRefreshQueued = true;
-            return;
-        }
-        reportingDataLoadInFlight = true;
-        try {
-            await loadReportingMapDataNow();
-        } finally {
-            reportingDataLoadInFlight = false;
-            if (reportingDataRefreshQueued) {
-                reportingDataRefreshQueued = false;
-                setTimeout(loadReportingMapData, 0);
-            }
-        }
+    // ---- Live NWS warning polygons: combined feeds, fast refresh, sweep ----
+    let liveNwsWarningSignatureDrawn = null;
+    let liveNwsWarningRefreshInFlight = false;
+    const LIVE_NWS_WARNING_REFRESH_MS = 30000;
+    const ENDED_ALERT_SWEEP_MS = 5000;
+
+    // IEM features first; NWS API features are added only for warnings IEM
+    // does not list. Returns null when both feeds are unavailable.
+    function combineLiveNwsWarningFeatures(iemPayload, nwsFeatures) {
+        const iemOk = !!(iemPayload && Array.isArray(iemPayload.features));
+        const nwsOk = Array.isArray(nwsFeatures);
+        if (!iemOk && !nwsOk) return null;
+        const eventKey = function(props) {
+            const key = nwsRadarAlertIdentityKey(props);
+            return key ? key.split('|').slice(0, 4).join('|') : '';
+        };
+        const merged = [];
+        const seen = new Set();
+        (iemOk ? iemPayload.features : []).forEach(function(f) {
+            if (!f || !f.properties) return;
+            const key = eventKey(f.properties);
+            if (key) seen.add(key);
+            merged.push(f);
+        });
+        (nwsOk ? nwsFeatures : []).forEach(function(f) {
+            if (!f || !f.properties) return;
+            const key = eventKey(f.properties);
+            if (key && seen.has(key)) return;
+            if (key) seen.add(key);
+            merged.push(f);
+        });
+        return merged;
     }
 
-    async function loadReportingMapDataNow() {
-        if (!reportingMap || !window.L) return;
-        const L_ref = window.L;
-
-        // Archived custom-alert deep links need one archive probe before any
-        // live overlay is allowed to render. If the link resolves to an
-        // archived alert, the probe activates historical mode and this load
-        // ends here. If it is still active, the second pass below is the
-        // ordinary live map.
-        if (historicalRadarPending && !historicalRadarState.active) {
-            const wasPending = true;
-            await loadCustomSkyAlerts();
-            historicalRadarPending = false;
-            if (historicalRadarState.active) {
-                await loadHistoricalReportingMapData(historicalRadarState.timestampMs);
-                return;
+    function liveNwsWarningSignature(features) {
+        return (features || []).map(function(f) {
+            let text = '';
+            try { text = JSON.stringify(f); } catch (e) { text = String(Math.random()); }
+            let hash = 0;
+            for (let i = 0; i < text.length; i++) {
+                hash = ((hash << 5) - hash + text.charCodeAt(i)) | 0;
             }
-            // The first pass intentionally suppresses live features while it
-            // checks the archive. Paint them only after that check completes.
-            if (wasPending) await loadCustomSkyAlerts();
-        }
+            return text.length + ':' + hash;
+        }).sort().join(',');
+    }
 
-        if (historicalRadarState.active) {
-            await loadHistoricalReportingMapData(
-                historicalRadarState.timestampMs || historicalRadarState.frames[historicalRadarState.index]
-            );
-            return;
-        }
-
-        setReportingRadarLayerForLocation();
-        syncReportingMapLayers();
-        ensureReportPinMarker();
-
-        // Load both official alert feeds on every refresh. Alert overlays are
-        // map data, not location-provider routing: a Canadian location should
-        // still show active NWS polygons, and a U.S. location should still
-        // show Canadian polygons whenever they are in the map view.
-        try {
-            // Download every polygon feed first (side by side), then clear
-            // and redraw the layer in one uninterrupted step. Clearing before
-            // the downloads left the map empty until they finished, which
-            // made every polygon blink on each refresh.
-            const prefetchAlertFeed = function(url, options) {
-                return fetch(url, options).then(function(response) {
-                    if (!response.ok) return { ok: false };
-                    return response.json().then(function(payload) {
-                        return { ok: true, json: function() { return payload; } };
-                    });
-                }).catch(function(error) {
-                    console.warn('[SkyMonitor] Map alert feed failed:', url, error);
-                    return { ok: false };
-                });
-            };
-            // Fetch the full Canadian alert footprint rather than tying
-            // the feed to the weather-location country or current
-            // viewport. Leaflet will only display the polygons in view.
-            var canadaAlertUrl = ENVIRONMENT_CANADA_ALERTS_URL +
-                '?f=json&lang=en-CA&limit=200&bbox=-141,41,-52,84';
-            const prefetchedAlertFeeds = await Promise.all([
-                prefetchAlertFeed(canadaAlertUrl, {
-                    cache: 'no-store',
-                    headers: { 'Accept': 'application/geo+json, application/json' }
-                }),
-                prefetchAlertFeed('https://mesonet.agron.iastate.edu/geojson/sbw.geojson'),
-                // IEM's SPS GeoJSON service returns only statements with
-                // storm-based polygons, excluding county-based SPS alerts.
-                prefetchAlertFeed('https://mesonet.agron.iastate.edu/geojson/sps.py', {
-                    cache: 'no-store',
-                    headers: { 'Accept': 'application/geo+json, application/json' }
-                })
-            ]);
-            // Nothing below waits on the network, so the old polygons are
-            // replaced by the new ones without an empty frame in between.
-            alertPolygonLayer.clearLayers();
-            removeReportingPopupEntries('nws');
-            removeReportingPopupEntries('environment-canada');
-            try {
-                var canadaRes = prefetchedAlertFeeds[0];
-                if (canadaRes.ok) {
-                    var canadaPayload = canadaRes.json();
-                    var canadaFeatures = Array.isArray(canadaPayload.features)
-                        ? canadaPayload.features : [];
-                    var seenCanadaAlerts = {};
-                    _groupEnvironmentCanadaAlertFeatures(canadaFeatures).forEach(function(feature, index) {
-                        if (!feature || !feature.geometry) return;
-                        var shortFusedStyle = _environmentCanadaShortFusedStyle(feature);
-                        if (!shortFusedStyle) return;
-                        var normalized = _normalizeEnvironmentCanadaAlert(feature, index);
-                        var expiresMs = Date.parse(normalized.expires || '');
-                        if (expiresMs && expiresMs <= Date.now()) return;
-                        var key = normalized.id || [normalized.title, normalized.areaDesc, normalized.expires].join('|');
-                        if (seenCanadaAlerts[key]) return;
-                        seenCanadaAlerts[key] = true;
-                        var color = _allOfficialAlertColor(
-                            feature, normalized.title, 'CA'
-                        );
-                        var popupCopy = _environmentCanadaPopupCopy(normalized.description);
-                        var statusText = String(feature.properties && feature.properties.status_en || '').toLowerCase();
-                        var issuedLabel = statusText.indexOf('update') !== -1 ? 'Updated' : 'Issued';
-                        var startDate = parseReportDate(normalized.onset);
-                        var startsIn = startDate && startDate.getTime() > Date.now()
-                            ? formatReportingMinutesUntilAt(startDate, Date.now())
-                            : '';
-                        var polygon = L_ref.geoJSON(dissolveAlertGeometry(feature.geometry), {
-                            style: {
-                                color: color,
-                                weight: reportingAlertBoundaryWeight(normalized.title),
-                                opacity: 0.95,
-                                fillColor: color,
-                                fillOpacity: 0.2
-                            }
-                        });
-                         registerReportingPopup(polygon, {
-                            source: 'environment-canada',
-                            allOfficialAlertCountry: 'CA',
-                            allOfficialAlertEventName: normalized.title,
-                            isPolygon: true,
-                            color: color,
-                             popupKey: normalized.id || [
-                                 normalized.title,
-                                 normalized.areaDesc,
-                                 normalized.issuedAt,
-                                 normalized.expires
-                             ].join('|'),
-                            title: escapeHtml(normalized.title),
-                            meta: 'EC' +
-                                (startsIn ? ' \u00B7 Starts in ' +
-                                    escapeHtml(startsIn) : '') +
-                                (normalized.expires ? ' \u00B7 ' +
-                                    escapeHtml(formatReportingExpiry(normalized.expires)) : ''),
-                            detail: reportingPopupDetailRows([
-                                [issuedLabel, normalized.issuedAt ? formatReportingDateTimeNoSeconds(normalized.issuedAt) : ''],
-                                [issuedLabel + ' by', 'Environment Canada'],
-                                ['Area', normalized.areaDesc],
-                                ['Starts at', startsIn ? formatReportingDateTimeNoSeconds(startDate) : ''],
-                                ['Valid through', normalized.expires ? formatReportingDateTimeNoSeconds(normalized.expires) : ''],
-                                ['Alert text', popupCopy.alertText],
-                                ['Instructions', popupCopy.instructions]
-                            ])
-                        });
-                        polygon.addTo(alertPolygonLayer);
-                    });
-                }
-            } catch (e) {
-                console.warn('[SkyMonitor] Environment Canada map alerts failed:', e);
-            }
-            try {
-                let sbwRes = prefetchedAlertFeeds[1];
-                let sbwPayload = sbwRes.ok ? sbwRes.json() : null;
-                const iemSbwUsable = !!(sbwPayload && Array.isArray(sbwPayload.features));
-                const iemHasDeepLink = iemSbwUsable && NWS_RADAR_DEEP_LINK_VTEC &&
-                    sbwPayload.features.some(function(f) {
-                        return f && nwsRadarAlertMatchesDeepLink(f.properties);
-                    });
-                // Live warning polygons normally come from IEM. When IEM is
-                // down (or is missing a linked live warning), fall back to the
-                // NWS API so live alerts and archive links keep working.
-                if (!iemSbwUsable || (NWS_RADAR_DEEP_LINK_VTEC && !iemHasDeepLink)) {
-                    const nwsFallback = await fetchNwsApiLiveWarningPolygons();
-                    if (nwsFallback.length) {
-                        const merged = iemSbwUsable ? sbwPayload.features.slice() : [];
-                        nwsFallback.forEach(function(f) {
-                            if (iemSbwUsable && merged.some(function(existing) {
-                                return nwsRadarAlertIdentityMatches(
-                                    existing.properties, f.properties);
-                            })) return;
-                            merged.push(f);
-                        });
-                        sbwPayload = { features: merged };
-                        sbwRes = { ok: true };
-                    }
-                }
-                if (sbwRes.ok && sbwPayload) {
-                    const sbwData = sbwPayload;
+    function drawLiveNwsWarningFeatures(features, L_ref) {
+        const sbwData = { features: features || [] };
                     // phenomena codes for short-fused warnings
                     const supportedShortFusedPhenomena = new Set([
                         'TO', 'SV', 'FF', 'MA', 'SQ', 'EW', 'DS'
@@ -29694,6 +30030,293 @@
                         });
                         _poly.addTo(alertPolygonLayer);
                     });
+    }
+
+    // Refreshes only the live warning polygons, and redraws them only when
+    // the combined feed content has changed since the last draw.
+    async function refreshLiveNwsWarningsOnly() {
+        const blocked = function() {
+            return !reportingMap || !window.L || !alertPolygonLayer ||
+                !window._radarRefreshTimer || document.hidden || !alertsVisible ||
+                reportingDataLoadInFlight || historicalRadarState.active ||
+                historicalRadarPending;
+        };
+        if (liveNwsWarningRefreshInFlight || blocked()) return;
+        liveNwsWarningRefreshInFlight = true;
+        try {
+            const results = await Promise.all([
+                fetch('https://mesonet.agron.iastate.edu/geojson/sbw.geojson', { cache: 'no-store' })
+                    .then(function(response) { return response.ok ? response.json() : null; })
+                    .catch(function() { return null; }),
+                fetchNwsApiLiveWarningPolygons()
+            ]);
+            if (blocked()) return;
+            const features = combineLiveNwsWarningFeatures(results[0], results[1]);
+            if (!features) return;
+            const signature = liveNwsWarningSignature(features);
+            if (signature === liveNwsWarningSignatureDrawn) return;
+            const isLiveWarningEntry = function(entry) {
+                return entry.source === 'nws' && !entry.isAllOfficialAlert &&
+                    !entry.archived && entry.nwsEventName !== 'Special Weather Statement';
+            };
+            reportingPopupEntries.filter(isLiveWarningEntry).forEach(function(entry) {
+                if (entry.layer && alertPolygonLayer.hasLayer(entry.layer)) {
+                    alertPolygonLayer.removeLayer(entry.layer);
+                }
+            });
+            reportingPopupEntries = reportingPopupEntries.filter(function(entry) {
+                return !isLiveWarningEntry(entry);
+            });
+            drawLiveNwsWarningFeatures(features, window.L);
+            liveNwsWarningSignatureDrawn = signature;
+            setTimeout(preloadVisibleReportingNwsAlertMetadata, 0);
+            if (allOfficialAlertsVisible) {
+                renderAllOfficialAlertsOnMap().catch(function() {});
+            }
+        } catch (error) {
+            console.warn('[SkyMonitor] Live warning refresh failed:', error);
+        } finally {
+            liveNwsWarningRefreshInFlight = false;
+        }
+    }
+
+    // Removes the outline of any warning that has ended, so nothing
+    // unclickable is left on the map between refreshes.
+    function sweepEndedReportingAlertPolygons() {
+        if (!reportingMap || !window._radarRefreshTimer || reportingDataLoadInFlight ||
+            historicalRadarState.active || historicalRadarPending) return;
+        const nowMs = Date.now();
+        const ended = reportingPopupEntries.filter(function(entry) {
+            if (!entry || !entry.layer || entry.archived) return false;
+            if (entry.source !== 'nws' && entry.source !== 'environment-canada') return false;
+            try { return reportingPopupEntryHasEnded(entry, nowMs); } catch (e) { return false; }
+        });
+        if (!ended.length) return;
+        reportingPopupEntries = reportingPopupEntries.filter(function(entry) {
+            return ended.indexOf(entry) === -1;
+        });
+        ended.forEach(function(entry) {
+            if (reportingPopupEntries.some(function(other) {
+                return other.layer === entry.layer;
+            })) return;
+            [alertPolygonLayer, allOfficialAlertLayer].forEach(function(group) {
+                if (group && group.hasLayer(entry.layer)) group.removeLayer(entry.layer);
+            });
+            if (reportingMap.hasLayer(entry.layer)) reportingMap.removeLayer(entry.layer);
+        });
+    }
+
+    setInterval(refreshLiveNwsWarningsOnly, LIVE_NWS_WARNING_REFRESH_MS);
+    setInterval(sweepEndedReportingAlertPolygons, ENDED_ALERT_SWEEP_MS);
+    document.addEventListener('visibilitychange', function() {
+        if (!document.hidden) {
+            sweepEndedReportingAlertPolygons();
+            refreshLiveNwsWarningsOnly();
+        }
+    });
+
+    async function loadReportingMapData() {
+        if (reportingDataLoadInFlight) {
+            reportingDataRefreshQueued = true;
+            return;
+        }
+        reportingDataLoadInFlight = true;
+        try {
+            await loadReportingMapDataNow();
+        } finally {
+            reportingDataLoadInFlight = false;
+            if (reportingDataRefreshQueued) {
+                reportingDataRefreshQueued = false;
+                setTimeout(loadReportingMapData, 0);
+            }
+        }
+    }
+
+    async function loadReportingMapDataNow() {
+        if (!reportingMap || !window.L) return;
+        const L_ref = window.L;
+
+        // Archived custom-alert deep links need one archive probe before any
+        // live overlay is allowed to render. If the link resolves to an
+        // archived alert, the probe activates historical mode and this load
+        // ends here. If it is still active, the second pass below is the
+        // ordinary live map.
+        if (historicalRadarPending && !historicalRadarState.active) {
+            const wasPending = true;
+            await loadCustomSkyAlerts();
+            historicalRadarPending = false;
+            if (historicalRadarState.active) {
+                await loadHistoricalReportingMapData(historicalRadarState.timestampMs);
+                return;
+            }
+            // The first pass intentionally suppresses live features while it
+            // checks the archive. Paint them only after that check completes.
+            if (wasPending) await loadCustomSkyAlerts();
+        }
+
+        if (historicalRadarState.active) {
+            await loadHistoricalReportingMapData(
+                historicalRadarState.timestampMs || historicalRadarState.frames[historicalRadarState.index]
+            );
+            return;
+        }
+
+        setReportingRadarLayerForLocation();
+        syncReportingMapLayers();
+        ensureReportPinMarker();
+
+        // Reports load alongside the alert feeds, so a slow or failing alert
+        // feed can no longer delay them or stop them from appearing.
+        const mapReportsPromise = loadMapReports().catch(function(error) {
+            console.warn('[SkyMonitor] Map reports failed:', error);
+        });
+
+        // Load both official alert feeds on every refresh. Alert overlays are
+        // map data, not location-provider routing: a Canadian location should
+        // still show active NWS polygons, and a U.S. location should still
+        // show Canadian polygons whenever they are in the map view.
+        try {
+            // Download every polygon feed first (side by side), then clear
+            // and redraw the layer in one uninterrupted step. Clearing before
+            // the downloads left the map empty until they finished, which
+            // made every polygon blink on each refresh.
+            const prefetchAlertFeed = function(url, options) {
+                return fetch(url, options).then(function(response) {
+                    if (!response.ok) return { ok: false };
+                    return response.json().then(function(payload) {
+                        return { ok: true, json: function() { return payload; } };
+                    });
+                }).catch(function(error) {
+                    console.warn('[SkyMonitor] Map alert feed failed:', url, error);
+                    return { ok: false };
+                });
+            };
+            // Fetch the full Canadian alert footprint rather than tying
+            // the feed to the weather-location country or current
+            // viewport. Leaflet will only display the polygons in view.
+            var canadaAlertUrl = ENVIRONMENT_CANADA_ALERTS_URL +
+                '?f=json&lang=en-CA&limit=200&bbox=-141,41,-52,84';
+            const prefetchedAlertFeeds = await Promise.all([
+                prefetchAlertFeed(canadaAlertUrl, {
+                    cache: 'no-store',
+                    headers: { 'Accept': 'application/geo+json, application/json' }
+                }),
+                prefetchAlertFeed('https://mesonet.agron.iastate.edu/geojson/sbw.geojson'),
+                // IEM's SPS GeoJSON service returns only statements with
+                // storm-based polygons, excluding county-based SPS alerts.
+                prefetchAlertFeed('https://mesonet.agron.iastate.edu/geojson/sps.py', {
+                    cache: 'no-store',
+                    headers: { 'Accept': 'application/geo+json, application/json' }
+                }),
+                // The NWS feed is fetched straight from the browser and
+                // combined with IEM so a warning missing from either still shows.
+                fetchNwsApiLiveWarningPolygons()
+            ]);
+            const liveWarningFeatures = combineLiveNwsWarningFeatures(
+                prefetchedAlertFeeds[1].ok ? prefetchedAlertFeeds[1].json() : null,
+                prefetchedAlertFeeds[3]
+            );
+            const alertFeedOk = [
+                prefetchedAlertFeeds[0].ok, !!liveWarningFeatures, prefetchedAlertFeeds[2].ok
+            ];
+            // Nothing below waits on the network, so the old polygons are
+            // replaced by the new ones without an empty frame in between.
+            const previousMapAlerts = reportingPopupEntries.filter(function(entry) {
+                return !entry.isAllOfficialAlert &&
+                    (entry.source === 'nws' || entry.source === 'environment-canada');
+            });
+            alertPolygonLayer.clearLayers();
+            removeReportingPopupEntries('nws');
+            removeReportingPopupEntries('environment-canada');
+            previousMapAlerts.forEach(function(entry) {
+                const feedIndex = entry.source === 'environment-canada' ? 0 :
+                    (entry.nwsEventName === 'Special Weather Statement' ? 2 : 1);
+                if (entry.source === 'environment-canada' &&
+                    !allOfficialAlertCountryEnabled('CA')) return;
+                if (!alertFeedOk[feedIndex]) {
+                    reportingPopupEntries.push(entry);
+                    if (entry.layer) entry.layer.addTo(alertPolygonLayer);
+                }
+            });
+            try {
+                var canadaRes = prefetchedAlertFeeds[0];
+                if (canadaRes.ok && allOfficialAlertCountryEnabled('CA')) {
+                    var canadaPayload = canadaRes.json();
+                    var canadaFeatures = Array.isArray(canadaPayload.features)
+                        ? canadaPayload.features : [];
+                    var seenCanadaAlerts = {};
+                    _groupEnvironmentCanadaAlertFeatures(canadaFeatures).forEach(function(feature, index) {
+                        if (!feature || !feature.geometry) return;
+                        var shortFusedStyle = _environmentCanadaShortFusedStyle(feature);
+                        if (!shortFusedStyle) return;
+                        var normalized = _normalizeEnvironmentCanadaAlert(feature, index);
+                        var expiresMs = Date.parse(normalized.expires || '');
+                        if (expiresMs && expiresMs <= Date.now()) return;
+                        var key = normalized.id || [normalized.title, normalized.areaDesc, normalized.expires].join('|');
+                        if (seenCanadaAlerts[key]) return;
+                        seenCanadaAlerts[key] = true;
+                        var color = _allOfficialAlertColor(
+                            feature, normalized.title, 'CA'
+                        );
+                        var popupCopy = _environmentCanadaPopupCopy(normalized.description);
+                        var statusText = String(feature.properties && feature.properties.status_en || '').toLowerCase();
+                        var issuedLabel = statusText.indexOf('update') !== -1 ? 'Updated' : 'Issued';
+                        var startDate = parseReportDate(normalized.onset);
+                        var startsIn = startDate && startDate.getTime() > Date.now()
+                            ? formatReportingMinutesUntilAt(startDate, Date.now())
+                            : '';
+                        var polygon = L_ref.geoJSON(dissolveAlertGeometry(feature.geometry), {
+                            style: {
+                                color: color,
+                                weight: reportingAlertBoundaryWeight(normalized.title),
+                                opacity: 0.95,
+                                fillColor: color,
+                                fillOpacity: 0.2
+                            }
+                        });
+                         registerReportingPopup(polygon, {
+                            source: 'environment-canada',
+                            alertProperties: Object.assign({}, feature.properties, {
+                                onset: normalized.onset, expires: normalized.expires
+                            }),
+                            expires: normalized.expires,
+                            allOfficialAlertCountry: 'CA',
+                            allOfficialAlertEventName: normalized.title,
+                            isPolygon: true,
+                            color: color,
+                             popupKey: normalized.id || [
+                                 normalized.title,
+                                 normalized.areaDesc,
+                                 normalized.issuedAt,
+                                 normalized.expires
+                             ].join('|'),
+                            title: escapeHtml(normalized.title),
+                            meta: 'EC' +
+                                (startsIn ? ' \u00B7 Starts in ' +
+                                    escapeHtml(startsIn) : '') +
+                                (normalized.expires ? ' \u00B7 ' +
+                                    escapeHtml(formatReportingExpiry(normalized.expires)) : ''),
+                            detail: reportingPopupDetailRows([
+                                [issuedLabel, normalized.issuedAt ? formatReportingDateTimeNoSeconds(normalized.issuedAt) : ''],
+                                [issuedLabel + ' by', 'Environment Canada'],
+                                ['Area', normalized.areaDesc],
+                                ['Starts at', startsIn ? formatReportingDateTimeNoSeconds(startDate) : ''],
+                                ['Valid through', normalized.expires ? formatReportingDateTimeNoSeconds(normalized.expires) : ''],
+                                ['Alert text', popupCopy.alertText],
+                                ['Instructions', popupCopy.instructions]
+                            ])
+                        });
+                        polygon.addTo(alertPolygonLayer);
+                    });
+                }
+            } catch (e) {
+                console.warn('[SkyMonitor] Environment Canada map alerts failed:', e);
+            }
+            try {
+                if (liveWarningFeatures) {
+                    drawLiveNwsWarningFeatures(liveWarningFeatures, L_ref);
+                    liveNwsWarningSignatureDrawn =
+                        liveNwsWarningSignature(liveWarningFeatures);
                     openDeepLinkedNwsRadarAlert();
                 }
             } catch (e) {
@@ -29716,9 +30339,13 @@
         } catch(e) {}
 
         // Active SkyMonitor custom alert polygons from the Cloudflare Worker
-        await loadCustomSkyAlerts();
+        try {
+            await loadCustomSkyAlerts();
+        } catch (error) {
+            console.warn('[SkyMonitor] Custom alerts failed:', error);
+        }
 
-        await loadMapReports();
+        await mapReportsPromise;
         if (allOfficialAlertsVisible) {
             await loadAllOfficialAlertsForMap();
         }
@@ -30068,7 +30695,45 @@
             setTimeout(function() { reject(new Error('Discussion body timed out')); }, ms);
         })]);
     }
+    // Winter-weather SPC MDs use blue; convective MDs keep their red styling.
+    function reportingSpcDiscussionColor(entry) {
+        const attributes = entry.discussionAttributes || {};
+        const hazard = reportingDiscussionAttribute(attributes, [
+            'CONCERNING', 'CONCERN', 'HAZARD', 'HAZARD_TYPE', 'MD_TYPE', 'TYPE'
+        ]);
+        const text = String(entry.discussionText || reportingDiscussionAttribute(attributes, [
+            'MD_TEXT', 'DISCUSSION', 'NARRATIVE', 'TEXT', 'SUMMARY', 'DESCRIPTION',
+            'PRODUCT_TEXT', 'PRODUCTTEXT'
+        ]) || '');
+        // Prefer the stated concern, not incidental snow mentioned in a storm MD.
+        const concerning = text.match(/\bConcerning\s*(?:\.{2,}|:)\s*([^\r\n]+)/i);
+        const stated = concerning ? concerning[1] : hazard;
+        // Any winter hazard named as the concern (snow squall, heavy snow,
+        // blizzard, freezing rain, sleet, ice, winter mixed precipitation...).
+        if (stated) {
+            return /\b(?:snow\w*|blizzard\w*|winter\w*|wintry|sleet|freezing|ice|icing|glaze|frozen|mixed[\s-]+precip\w*)\b/i.test(stated)
+                ? '#3b82f6' : '#ef4444';
+        }
+        // No stated concern: only clear winter phrases in the body count.
+        return /\b(?:heavy[\s-]+snow\w*|snow[\s-]+squalls?|blizzard|freezing[\s-]+(?:rain|drizzle)|ice[\s-]+storm|winter[\s-]+mixed[\s-]+precip\w*)\b/i.test(text)
+            ? '#3b82f6' : '#ef4444';
+    }
+
+    function refreshReportingSpcDiscussionColor(entry) {
+        if (!entry || entry.provider !== 'SPC') return;
+        const color = reportingSpcDiscussionColor(entry);
+        entry.color = color;
+        if (entry.layer && typeof entry.layer.setStyle === 'function') {
+            entry.layer.setStyle({ color: color, fillColor: color });
+        }
+        if (entry._popupId) {
+            const card = document.getElementById(entry._popupId);
+            if (card) card.style.borderLeftColor = color;
+        }
+    }
+
     function refreshOpenReportingDiscussionPopup(entry) {
+        refreshReportingSpcDiscussionColor(entry);
         if (entry && entry.detail) {
             try { updateReportingPopupEntry(entry, entry.detail); } catch (e) {}
         }
@@ -30118,12 +30783,37 @@
                     if (product && product.issued) entry.issued = product.issued;
                     if (product && product.validWindow) entry.validWindow = product.validWindow;
                 } else {
-                    const response = await _weatherFetchRetry(entry.officialUrl, {
-                        cache: 'no-store'
-                    });
-                    if (!response.ok) throw new Error('Official discussion ' + response.status);
-                    const html = await reportingReadBodyWithTimeout(response.text(), 15000);
-                    officialText = reportingDiscussionTextFromHtml(html);
+                    // SPC's site intermittently stalls, so ask the Worker
+                    // first (it keeps a cached copy of each discussion) and
+                    // only then fall back to spc.noaa.gov directly.
+                    if (entry.provider === 'SPC' && entry.discussionNumber) {
+                        try {
+                            const cachedResponse = await _weatherFetchRetry(
+                                WEATHER_WORKER_URL + '/api/weather/spc-md?id=' +
+                                    encodeURIComponent(entry.discussionNumber),
+                                { cache: 'no-store' },
+                                [8000]
+                            );
+                            if (cachedResponse.ok) {
+                                const product = await reportingReadBodyWithTimeout(
+                                    cachedResponse.json(), 8000
+                                );
+                                officialText = String(
+                                    product && product.discussionText || ''
+                                ).trim();
+                            }
+                        } catch (workerError) {
+                            officialText = '';
+                        }
+                    }
+                    if (!officialText) {
+                        const response = await _weatherFetchRetry(entry.officialUrl, {
+                            cache: 'no-store'
+                        }, [9000, 12000]);
+                        if (!response.ok) throw new Error('Official discussion ' + response.status);
+                        const html = await reportingReadBodyWithTimeout(response.text(), 15000);
+                        officialText = reportingDiscussionTextFromHtml(html);
+                    }
                 }
                 if (officialText) {
                     entry.discussionText = prepareReportingDiscussionText(
@@ -30188,6 +30878,7 @@
                 entry.discussionText
             );
         }
+        refreshReportingSpcDiscussionColor(entry);
         entry.detail = reportingDiscussionDetail(entry, entry.discussionText);
         entry.meta = reportingDiscussionMeta(entry, Date.now());
         entry.refreshPopupTiming = function(nowMs) {
@@ -30326,6 +31017,9 @@
                 'Name', 'name'
             ]).replace(/[^a-z]/gi, '').toLowerCase();
             if (discussionName === 'noarea') return;
+            const discussionColor = reportingSpcDiscussionColor({
+                discussionAttributes: attributes
+            });
             const rings = feature.geometry && feature.geometry.rings;
             if (!Array.isArray(rings) || !rings.length) return;
             const polygonLayers = rings.map(function(ring) {
@@ -30357,10 +31051,10 @@
                 return latlngs.length >= 3
                     ? L_ref.polygon(latlngs, {
                         pane: 'spc-wpc-discussions',
-                        color: '#ef4444',
+                        color: discussionColor,
                         weight: 2.8,
                         opacity: 0.96,
-                        fillColor: '#ef4444',
+                        fillColor: discussionColor,
                         fillOpacity: 0.22
                     })
                     : null;
@@ -30399,11 +31093,13 @@
                 source: 'spc-wpc-discussions',
                 isPolygon: true,
                 popupNoun: 'discussion',
-                color: '#ef4444',
+                color: discussionColor,
                 popupKey: 'spc-md:' + (discussionNumber || feature.id || index),
                 title: escapeHtml('Mesoscale Discussion' +
                     (discussionNumber ? ' #' + discussionNumber : '')),
                 provider: 'SPC',
+                discussionAttributes: attributes,
+                layer: layer,
                 discussionNumber: discussionNumber,
                 sourceLabel: 'SPC',
                 officialUrl: officialUrl,
@@ -30583,10 +31279,37 @@
             .join(', ');
     }
 
+    // Only the newest report load may redraw: an older, slower response
+    // must never overwrite (or wipe) what a newer one has drawn.
+    let mapReportsRequestSeq = 0;
+    let mapReportsRetryTimer = null;
+    let lsrEmptyResponseStreak = 0;
+    function fetchMapReportsJson(url, timeoutMs) {
+        const controller = typeof AbortController === 'function' ? new AbortController() : null;
+        const timer = setTimeout(function() {
+            if (controller) controller.abort();
+        }, timeoutMs || 15000);
+        return fetch(url, controller ? { signal: controller.signal } : undefined)
+            .then(function(response) { return response.ok ? response.json() : null; })
+            .catch(function(error) {
+                console.warn('[SkyMonitor] Report feed failed:', url, error);
+                return null;
+            })
+            .finally(function() { clearTimeout(timer); });
+    }
+    function scheduleMapReportsRetry() {
+        if (mapReportsRetryTimer) return;
+        mapReportsRetryTimer = setTimeout(function() {
+            mapReportsRetryTimer = null;
+            if (!historicalRadarState.active && window._radarRefreshTimer) loadMapReports();
+        }, 15000);
+    }
+
     async function loadMapReports() {
         if (!lsrLayer || !userReportLayer) return;
         const L_ref = window.L;
         if (!L_ref) return;
+        const requestSeq = ++mapReportsRequestSeq;
         const historicalTimestampMs = arguments.length ? Number(arguments[0]) : 0;
         const isHistorical = isFinite(historicalTimestampMs) && historicalTimestampMs > 0;
         const showOlder = !!document.getElementById('show-older-reports')?.checked;
@@ -30621,13 +31344,31 @@
                     ),
                     { cache: 'no-store' }
                 )
-                : await fetch(lsrUrl).then(function(response) {
-                    return response.ok ? response.json() : null;
-                });
+                : await fetchMapReportsJson(lsrUrl, 15000);
+            if (requestSeq !== mapReportsRequestSeq) return;
+            const lsrFeatureCount = lsrData && Array.isArray(lsrData.features)
+                ? lsrData.features.length : -1;
+            // A failed live download, or one sudden empty answer while reports
+            // are on the map, keeps the current reports and tries again soon.
+            let keepCurrentLsr = false;
+            if (!isHistorical) {
+                if (lsrFeatureCount < 0) {
+                    keepCurrentLsr = true;
+                } else if (lsrFeatureCount === 0 && lsrLayer.getLayers().length &&
+                    lsrEmptyResponseStreak < 1) {
+                    lsrEmptyResponseStreak++;
+                    keepCurrentLsr = true;
+                } else {
+                    lsrEmptyResponseStreak = 0;
+                }
+                if (keepCurrentLsr) scheduleMapReportsRetry();
+            }
             // Swap only after the download so reports do not blink.
+            if (!keepCurrentLsr) {
             lsrLayer.clearLayers();
             removeReportingPopupEntries('iem-lsr');
-            if (lsrData) {
+            }
+            if (lsrData && !keepCurrentLsr) {
                     const LSR_ICON_TYPES = { tornado:'Tornado / Funnel Cloud', funnel:'Tornado / Funnel Cloud', hail:'Hail', wind:'Wind Damage', wnd:'Wind Damage', tstm:'Thunderstorm', flood:'Flooding', snow:'Heavy Snow', rain:'Rain', ice:'Ice / Freezing Rain', lightning:'Lightning Strike', fire:'Fire', dust:'Dust Storm', fog:'Fog', trop:'Tropical Cyclone', cyclone:'Tropical Cyclone' };
                  const LSR_COLORS = { tornado:'#ff1744', funnel:'#90a4ae', hail:'#e0f7fa', wind:'#ff9100', wnd:'#ff9100', tstm:'#ffeb3b', flood:'#00e676', snow:'#ffffff', rain:'#4fc3f7', fire:'#ff5722', ice:'#81d4fa', lightning:'#90a4ae', dust:'#c8a800', fog:'#90a4ae', trop:'#e040fb', cyclone:'#e040fb' };
                 // IEM uses several abbreviated storm-report type names. Resolve
@@ -30641,17 +31382,20 @@
                     'tstm wnd dmg': { icon: 'Wind Damage', color: '#ffeb3b' },
                     'tstm wind dmg': { icon: 'Wind Damage', color: '#ffeb3b' },
                     'tstm wnd gst': { icon: 'Thunderstorm', color: '#ffeb3b' },
-                    'tstm wind gust': { icon: 'Thunderstorm', color: '#ffeb3b' }
+                    'tstm wind gust': { icon: 'Thunderstorm', color: '#ffeb3b' },
+                    'snow squall': { icon: 'Snow Squall', color: '#ffffff' },
+                    'snow squalls': { icon: 'Snow Squall', color: '#ffffff' }
                 };
                 (lsrData.features || []).forEach(function(f) {
-                    if (!f.geometry || !f.geometry.coordinates) return;
-                    const lo = f.geometry.coordinates[0], la = f.geometry.coordinates[1];
-                    const props = f.properties;
+                    if (!f || !f.geometry || !Array.isArray(f.geometry.coordinates)) return;
+                    const lo = Number(f.geometry.coordinates[0]), la = Number(f.geometry.coordinates[1]);
+                    if (!isFinite(lo) || !isFinite(la)) return;
+                    const props = f.properties || {};
                     const reportDate = parseReportDate(props.valid);
                     if (isHistorical && (!reportDate ||
                         reportDate.getTime() > now ||
                         reportDate.getTime() < now - lsrHours * 3600 * 1000)) return;
-                     const rawLsrType = props.typetext || props.type || '';
+                     const rawLsrType = String(props.typetext || props.type || '');
                      const lsrTypeLabel = normalizeIemLsrTypeLabel(rawLsrType);
                      const typeKey = rawLsrType.toLowerCase().replace(/[-_]+/g, ' ').replace(/\s+/g, ' ').trim();
                     const exactStyle = LSR_EXACT_STYLES[typeKey];
@@ -30730,9 +31474,13 @@
                     REPORTS_WORKER_URL,
                     { cache: 'no-store' }
                 )
-                : await fetch(REPORTS_WORKER_URL).then(function(response) {
-                    return response.ok ? response.json() : null;
-                });
+                : await fetchMapReportsJson(REPORTS_WORKER_URL, 15000);
+            if (requestSeq !== mapReportsRequestSeq) return;
+            // A failed live download keeps the reports already on the map.
+            if (!payload && !isHistorical) {
+                scheduleMapReportsRetry();
+                return;
+            }
             // Swap only after the download so reports do not blink.
             userReportLayer.clearLayers();
             removeReportingPopupEntries('skymonitor-reports');
@@ -36309,7 +37057,7 @@
             // Version the registration so GitHub Pages does not keep serving an
             // older cached app shell after an inline HTML/JS update. The hourly
             // temperature renderer is part of this document, not sw.js.
-            navigator.serviceWorker.register('/sw.js?v=20261113-offscreen-alert-prefetch').then(function(reg) {
+            navigator.serviceWorker.register('/sw.js?v=20261211-offline-save-fix').then(function(reg) {
                 _swReg = reg;
                 if ('PushManager' in window) {
                     setTimeout(function() {
@@ -36862,5 +37610,16 @@
     document.addEventListener('visibilitychange', function () {
         if (document.visibilityState === 'visible') _applyDynType();
     });
+</script>
+<script>
+(function(){
+    function reset(e){
+        if(!document.documentElement.classList.contains('radar-route'))return;
+        var t=e.target;
+        if(t===document){ if(window.scrollY||window.scrollX) window.scrollTo(0,0); return; }
+        if(t && t.id && /^(dashboard|reporting-tab|reporting-map-card)$/.test(t.id) && t.scrollTop) t.scrollTop=0;
+    }
+    document.addEventListener('scroll',reset,true);
+})();
 </script>
 </html>
