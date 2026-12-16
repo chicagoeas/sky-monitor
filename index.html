@@ -19128,8 +19128,12 @@
         const props = reportingPopupLiveProperties(entry);
         const status = String(props.status_en || props.status || props.state || '')
             .trim().toLowerCase();
-        if (['ended', 'expired', 'cancelled', 'canceled', 'cancel', 'can', 'exp',
-            'inactive', 'closed', 'withdrawn', 'superseded', 'upg'].includes(status) ||
+        // NWS "EXP" means "will expire at the stated time"; the end-time
+        // checks below decide when such a warning has really ended.
+        const nwsWillExpire = entry.source === 'nws' && status === 'exp';
+        if ((!nwsWillExpire &&
+            ['ended', 'expired', 'cancelled', 'canceled', 'cancel', 'can', 'exp',
+            'inactive', 'closed', 'withdrawn', 'superseded', 'upg'].includes(status)) ||
             String(props.messageType || '').toLowerCase() === 'cancel' ||
             props.active === false || props.is_active === false ||
             props.replacedBy || props.replacedAt) return true;
@@ -22003,22 +22007,28 @@
         const props = properties || {};
         const now = isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
         if (String(props.messageType || '').toLowerCase() === 'cancel') return true;
+        // An EXP ("will expire at ...") statement is issued shortly before
+        // the end time. The warning stays in effect until that time, so EXP
+        // alone only counts as ended once the stated end has passed.
+        const endValue = props.ends || props.expire || props.polygon_end || props.expires;
+        const endMs = endValue ? new Date(endValue).getTime() : NaN;
+        const stillRunning = isFinite(endMs) && endMs > now;
         const status = String(props.status || '').trim().toUpperCase();
-        if (status === 'CAN' || status === 'EXP' || status === 'UPG' ||
+        if (status === 'CAN' || status === 'UPG' ||
             status === 'CANCEL' || status === 'CANCELLED' || status === 'CANCELED') return true;
+        if (status === 'EXP' && !stillRunning) return true;
         if (props.replacedBy || props.replacedAt) return true;
         const params = props.parameters || {};
         const vtec = (Array.isArray(params.VTEC) ? params.VTEC : [params.VTEC])
             .map(function(v) { return String(v || '').toUpperCase(); })
             .filter(function(v) { return /\/[OTEX]\.[A-Z]{3}\./.test(v); });
         if (vtec.length && vtec.every(function(v) {
+            return /\/[OTEX]\.(?:CAN|UPG)\./.test(v);
+        })) return true;
+        if (vtec.length && !stillRunning && vtec.every(function(v) {
             return /\/[OTEX]\.(?:CAN|EXP|UPG)\./.test(v);
         })) return true;
-        const endValue = props.ends || props.expire || props.polygon_end || props.expires;
-        if (endValue) {
-            const endMs = new Date(endValue).getTime();
-            if (isFinite(endMs) && endMs <= now) return true;
-        }
+        if (isFinite(endMs) && endMs <= now) return true;
         return false;
     }
 
@@ -29435,7 +29445,7 @@
                 cache: 'no-store',
                 headers: { 'Accept': 'application/geo+json' }
             });
-            if (!response.ok) return [];
+            if (!response.ok) return null;
             const payload = await response.json();
             const out = [];
             (payload.features || []).forEach(function(feature) {
@@ -29469,7 +29479,7 @@
             return out;
         } catch (error) {
             console.warn('[SkyMonitor] NWS API warning fallback failed:', error);
-            return [];
+            return null;
         }
     }
 
@@ -29771,6 +29781,205 @@
         _finishHistoricalRadarLoading(loadToken);
     }
 
+    // ---- Live NWS warning polygons: combined feeds, fast refresh, sweep ----
+    let liveNwsWarningSignatureDrawn = null;
+    let liveNwsWarningRefreshInFlight = false;
+    const LIVE_NWS_WARNING_REFRESH_MS = 30000;
+    const ENDED_ALERT_SWEEP_MS = 5000;
+
+    // IEM features first; NWS API features are added only for warnings IEM
+    // does not list. Returns null when both feeds are unavailable.
+    function combineLiveNwsWarningFeatures(iemPayload, nwsFeatures) {
+        const iemOk = !!(iemPayload && Array.isArray(iemPayload.features));
+        const nwsOk = Array.isArray(nwsFeatures);
+        if (!iemOk && !nwsOk) return null;
+        const eventKey = function(props) {
+            const key = nwsRadarAlertIdentityKey(props);
+            return key ? key.split('|').slice(0, 4).join('|') : '';
+        };
+        const merged = [];
+        const seen = new Set();
+        (iemOk ? iemPayload.features : []).forEach(function(f) {
+            if (!f || !f.properties) return;
+            const key = eventKey(f.properties);
+            if (key) seen.add(key);
+            merged.push(f);
+        });
+        (nwsOk ? nwsFeatures : []).forEach(function(f) {
+            if (!f || !f.properties) return;
+            const key = eventKey(f.properties);
+            if (key && seen.has(key)) return;
+            if (key) seen.add(key);
+            merged.push(f);
+        });
+        return merged;
+    }
+
+    function liveNwsWarningSignature(features) {
+        return (features || []).map(function(f) {
+            let text = '';
+            try { text = JSON.stringify(f); } catch (e) { text = String(Math.random()); }
+            let hash = 0;
+            for (let i = 0; i < text.length; i++) {
+                hash = ((hash << 5) - hash + text.charCodeAt(i)) | 0;
+            }
+            return text.length + ':' + hash;
+        }).sort().join(',');
+    }
+
+    function drawLiveNwsWarningFeatures(features, L_ref) {
+        const sbwData = { features: features || [] };
+                    // phenomena codes for short-fused warnings
+                    const supportedShortFusedPhenomena = new Set([
+                        'TO', 'SV', 'FF', 'MA', 'SQ', 'EW', 'DS'
+                    ]);
+                    (sbwData.features || []).forEach(function(f) {
+                        const ph = (f.properties.phenomena || '').toUpperCase();
+                        const sig = (f.properties.significance || '').toUpperCase();
+                        if (sig !== 'W') return; // warnings only
+                        if (isInactiveNwsAlertProperties(f.properties)) return;
+                        if (!supportedShortFusedPhenomena.has(ph)) return;
+                        // Explicitly exclude Marine Weather Statements — only allow Special Marine Warnings (MA.W)
+                        if ((f.properties.type || '').toLowerCase().includes('statement')) return;
+                        if (!f.geometry) return;
+                        const nwsEvent = ph === 'MA' && sig === 'W'
+                            ? 'Special Marine Warning'
+                            : (f.properties.type || f.properties.ps || ph + ' Warning');
+                        const color = _allOfficialAlertColor(
+                            f, nwsEvent, 'US'
+                        );
+                        const visual = nwsAlertVisualData(f.properties, nwsEvent);
+                        const expiresText = f.properties.expire || f.properties.polygon_end;
+                        const _poly = L_ref.geoJSON(dissolveAlertGeometry(f.geometry), { style: {
+                            color: color,
+                            weight: reportingAlertBoundaryWeight(nwsEvent),
+                            opacity: 0.95,
+                            fillOpacity: 0.2,
+                            className: visual.isEmergencyBoundary
+                                ? 'nws-emergency-boundary' : ''
+                        } });
+                         registerReportingPopup(_poly, {
+                            source: 'nws',
+                            isPolygon: true,
+                            color: color,
+                            nwsAlertProperties: f.properties,
+                            nwsEventName: nwsEvent,
+                             popupKey: [
+                                 f.properties.product_identifier || f.properties.id ||
+                                     f.properties.href || '',
+                                 f.properties.wfo || '',
+                                 nwsEvent,
+                                 expiresText || ''
+                             ].join('|'),
+                            title: escapeHtml(nwsEvent),
+                            meta: escapeHtml(f.properties.wfo || 'NWS') +
+                                (expiresText ? ' \u00B7 ' +
+                                    escapeHtml(formatReportingExpiry(expiresText)) : ''),
+                            detail: '<span style="opacity:0.72;">Loading full alert details\u2026</span>',
+                            loadDetails: function(latlng) {
+                                if (this._nwsMetadataPromise) return this._nwsMetadataPromise;
+                                const popupEntry = this;
+                                this._nwsMetadataPromise = loadNwsReportingDetails(
+                                    popupEntry,
+                                    latlng,
+                                    nwsEvent,
+                                    f.properties.wfo || ''
+                                ).then(function(detail) {
+                                    if (!popupEntry._nwsMetadataMatched) {
+                                        popupEntry._nwsMetadataPromise = null;
+                                    }
+                                    return detail;
+                                });
+                                return this._nwsMetadataPromise;
+                            }
+                        });
+                        _poly.addTo(alertPolygonLayer);
+                    });
+    }
+
+    // Refreshes only the live warning polygons, and redraws them only when
+    // the combined feed content has changed since the last draw.
+    async function refreshLiveNwsWarningsOnly() {
+        const blocked = function() {
+            return !reportingMap || !window.L || !alertPolygonLayer ||
+                !window._radarRefreshTimer || document.hidden || !alertsVisible ||
+                reportingDataLoadInFlight || historicalRadarState.active ||
+                historicalRadarPending;
+        };
+        if (liveNwsWarningRefreshInFlight || blocked()) return;
+        liveNwsWarningRefreshInFlight = true;
+        try {
+            const results = await Promise.all([
+                fetch('https://mesonet.agron.iastate.edu/geojson/sbw.geojson', { cache: 'no-store' })
+                    .then(function(response) { return response.ok ? response.json() : null; })
+                    .catch(function() { return null; }),
+                fetchNwsApiLiveWarningPolygons()
+            ]);
+            if (blocked()) return;
+            const features = combineLiveNwsWarningFeatures(results[0], results[1]);
+            if (!features) return;
+            const signature = liveNwsWarningSignature(features);
+            if (signature === liveNwsWarningSignatureDrawn) return;
+            const isLiveWarningEntry = function(entry) {
+                return entry.source === 'nws' && !entry.isAllOfficialAlert &&
+                    !entry.archived && entry.nwsEventName !== 'Special Weather Statement';
+            };
+            reportingPopupEntries.filter(isLiveWarningEntry).forEach(function(entry) {
+                if (entry.layer && alertPolygonLayer.hasLayer(entry.layer)) {
+                    alertPolygonLayer.removeLayer(entry.layer);
+                }
+            });
+            reportingPopupEntries = reportingPopupEntries.filter(function(entry) {
+                return !isLiveWarningEntry(entry);
+            });
+            drawLiveNwsWarningFeatures(features, window.L);
+            liveNwsWarningSignatureDrawn = signature;
+            setTimeout(preloadVisibleReportingNwsAlertMetadata, 0);
+            if (allOfficialAlertsVisible) {
+                renderAllOfficialAlertsOnMap().catch(function() {});
+            }
+        } catch (error) {
+            console.warn('[SkyMonitor] Live warning refresh failed:', error);
+        } finally {
+            liveNwsWarningRefreshInFlight = false;
+        }
+    }
+
+    // Removes the outline of any warning that has ended, so nothing
+    // unclickable is left on the map between refreshes.
+    function sweepEndedReportingAlertPolygons() {
+        if (!reportingMap || !window._radarRefreshTimer || reportingDataLoadInFlight ||
+            historicalRadarState.active || historicalRadarPending) return;
+        const nowMs = Date.now();
+        const ended = reportingPopupEntries.filter(function(entry) {
+            if (!entry || !entry.layer || entry.archived) return false;
+            if (entry.source !== 'nws' && entry.source !== 'environment-canada') return false;
+            try { return reportingPopupEntryHasEnded(entry, nowMs); } catch (e) { return false; }
+        });
+        if (!ended.length) return;
+        reportingPopupEntries = reportingPopupEntries.filter(function(entry) {
+            return ended.indexOf(entry) === -1;
+        });
+        ended.forEach(function(entry) {
+            if (reportingPopupEntries.some(function(other) {
+                return other.layer === entry.layer;
+            })) return;
+            [alertPolygonLayer, allOfficialAlertLayer].forEach(function(group) {
+                if (group && group.hasLayer(entry.layer)) group.removeLayer(entry.layer);
+            });
+            if (reportingMap.hasLayer(entry.layer)) reportingMap.removeLayer(entry.layer);
+        });
+    }
+
+    setInterval(refreshLiveNwsWarningsOnly, LIVE_NWS_WARNING_REFRESH_MS);
+    setInterval(sweepEndedReportingAlertPolygons, ENDED_ALERT_SWEEP_MS);
+    document.addEventListener('visibilitychange', function() {
+        if (!document.hidden) {
+            sweepEndedReportingAlertPolygons();
+            refreshLiveNwsWarningsOnly();
+        }
+    });
+
     async function loadReportingMapData() {
         if (reportingDataLoadInFlight) {
             reportingDataRefreshQueued = true;
@@ -29857,8 +30066,18 @@
                 prefetchAlertFeed('https://mesonet.agron.iastate.edu/geojson/sps.py', {
                     cache: 'no-store',
                     headers: { 'Accept': 'application/geo+json, application/json' }
-                })
+                }),
+                // The NWS feed is fetched straight from the browser and
+                // combined with IEM so a warning missing from either still shows.
+                fetchNwsApiLiveWarningPolygons()
             ]);
+            const liveWarningFeatures = combineLiveNwsWarningFeatures(
+                prefetchedAlertFeeds[1].ok ? prefetchedAlertFeeds[1].json() : null,
+                prefetchedAlertFeeds[3]
+            );
+            const alertFeedOk = [
+                prefetchedAlertFeeds[0].ok, !!liveWarningFeatures, prefetchedAlertFeeds[2].ok
+            ];
             // Nothing below waits on the network, so the old polygons are
             // replaced by the new ones without an empty frame in between.
             const previousMapAlerts = reportingPopupEntries.filter(function(entry) {
@@ -29871,7 +30090,7 @@
             previousMapAlerts.forEach(function(entry) {
                 const feedIndex = entry.source === 'environment-canada' ? 0 :
                     (entry.nwsEventName === 'Special Weather Statement' ? 2 : 1);
-                if (!prefetchedAlertFeeds[feedIndex].ok) {
+                if (!alertFeedOk[feedIndex]) {
                     reportingPopupEntries.push(entry);
                     if (entry.layer) entry.layer.addTo(alertPolygonLayer);
                 }
@@ -29951,99 +30170,10 @@
                 console.warn('[SkyMonitor] Environment Canada map alerts failed:', e);
             }
             try {
-                let sbwRes = prefetchedAlertFeeds[1];
-                let sbwPayload = sbwRes.ok ? sbwRes.json() : null;
-                const iemSbwUsable = !!(sbwPayload && Array.isArray(sbwPayload.features));
-                const iemHasDeepLink = iemSbwUsable && NWS_RADAR_DEEP_LINK_VTEC &&
-                    sbwPayload.features.some(function(f) {
-                        return f && nwsRadarAlertMatchesDeepLink(f.properties);
-                    });
-                // Live warning polygons normally come from IEM. When IEM is
-                // down (or is missing a linked live warning), fall back to the
-                // NWS API so live alerts and archive links keep working.
-                if (!iemSbwUsable || (NWS_RADAR_DEEP_LINK_VTEC && !iemHasDeepLink)) {
-                    const nwsFallback = await fetchNwsApiLiveWarningPolygons();
-                    if (nwsFallback.length) {
-                        const merged = iemSbwUsable ? sbwPayload.features.slice() : [];
-                        nwsFallback.forEach(function(f) {
-                            if (iemSbwUsable && merged.some(function(existing) {
-                                return nwsRadarAlertIdentityMatches(
-                                    existing.properties, f.properties);
-                            })) return;
-                            merged.push(f);
-                        });
-                        sbwPayload = { features: merged };
-                        sbwRes = { ok: true };
-                    }
-                }
-                if (sbwRes.ok && sbwPayload) {
-                    const sbwData = sbwPayload;
-                    // phenomena codes for short-fused warnings
-                    const supportedShortFusedPhenomena = new Set([
-                        'TO', 'SV', 'FF', 'MA', 'SQ', 'EW', 'DS'
-                    ]);
-                    (sbwData.features || []).forEach(function(f) {
-                        const ph = (f.properties.phenomena || '').toUpperCase();
-                        const sig = (f.properties.significance || '').toUpperCase();
-                        if (sig !== 'W') return; // warnings only
-                        if (isInactiveNwsAlertProperties(f.properties)) return;
-                        if (!supportedShortFusedPhenomena.has(ph)) return;
-                        // Explicitly exclude Marine Weather Statements — only allow Special Marine Warnings (MA.W)
-                        if ((f.properties.type || '').toLowerCase().includes('statement')) return;
-                        if (!f.geometry) return;
-                        const nwsEvent = ph === 'MA' && sig === 'W'
-                            ? 'Special Marine Warning'
-                            : (f.properties.type || f.properties.ps || ph + ' Warning');
-                        const color = _allOfficialAlertColor(
-                            f, nwsEvent, 'US'
-                        );
-                        const visual = nwsAlertVisualData(f.properties, nwsEvent);
-                        const expiresText = f.properties.expire || f.properties.polygon_end;
-                        const _poly = L_ref.geoJSON(dissolveAlertGeometry(f.geometry), { style: {
-                            color: color,
-                            weight: reportingAlertBoundaryWeight(nwsEvent),
-                            opacity: 0.95,
-                            fillOpacity: 0.2,
-                            className: visual.isEmergencyBoundary
-                                ? 'nws-emergency-boundary' : ''
-                        } });
-                         registerReportingPopup(_poly, {
-                            source: 'nws',
-                            isPolygon: true,
-                            color: color,
-                            nwsAlertProperties: f.properties,
-                            nwsEventName: nwsEvent,
-                             popupKey: [
-                                 f.properties.product_identifier || f.properties.id ||
-                                     f.properties.href || '',
-                                 f.properties.wfo || '',
-                                 nwsEvent,
-                                 expiresText || ''
-                             ].join('|'),
-                            title: escapeHtml(nwsEvent),
-                            meta: escapeHtml(f.properties.wfo || 'NWS') +
-                                (expiresText ? ' \u00B7 ' +
-                                    escapeHtml(formatReportingExpiry(expiresText)) : ''),
-                            detail: '<span style="opacity:0.72;">Loading full alert details\u2026</span>',
-                            loadDetails: function(latlng) {
-                                if (this._nwsMetadataPromise) return this._nwsMetadataPromise;
-                                const popupEntry = this;
-                                this._nwsMetadataPromise = loadNwsReportingDetails(
-                                    popupEntry,
-                                    latlng,
-                                    nwsEvent,
-                                    f.properties.wfo || ''
-                                ).then(function(detail) {
-                                    if (!popupEntry._nwsMetadataMatched) {
-                                        popupEntry._nwsMetadataPromise = null;
-                                    }
-                                    return detail;
-                                });
-                                return this._nwsMetadataPromise;
-                            }
-                        });
-                        _poly.addTo(alertPolygonLayer);
-                    });
+                if (liveWarningFeatures) {
+                    drawLiveNwsWarningFeatures(liveWarningFeatures, L_ref);
+                    liveNwsWarningSignatureDrawn =
+                        liveNwsWarningSignature(liveWarningFeatures);
                     openDeepLinkedNwsRadarAlert();
                 }
             } catch (e) {
