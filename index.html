@@ -1938,6 +1938,20 @@
             border-radius: 8px; background: rgba(255,255,255,0.06);
         }
         .road-webcam-shot span { display: block; font-size: 0.85em; color: #cdd5e0; margin-bottom: 4px; }
+        .road-webcam-shot button { position: relative; }
+        .road-webcam-shot .road-webcam-play {
+            position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+            width: 46px; height: 46px; margin: 0; border-radius: 50%;
+            display: flex; align-items: center; justify-content: center;
+            background: rgba(0,0,0,0.62); border: 1.5px solid rgba(255,255,255,0.85);
+            color: #fff; font-size: 18px; line-height: 1; padding-left: 3px;
+            box-sizing: border-box; pointer-events: none;
+        }
+        .road-webcam-shot .road-webcam-live {
+            position: absolute; left: 6px; top: 6px; margin: 0; padding: 2px 6px;
+            border-radius: 4px; background: #d32f2f; color: #fff;
+            font-size: 0.72em; font-weight: 700; letter-spacing: 0.04em; pointer-events: none;
+        }
         .reporting-popup-card-detail p {
             display: grid; grid-template-columns: minmax(64px, 30%) minmax(0, 1fr);
              column-gap: 6px; align-items: start; margin: 2px 0 0;
@@ -2004,9 +2018,19 @@
             align-items: center; justify-content: center; padding: 20px;
             background: rgba(0,0,0,0.92); box-sizing: border-box;
         }
-        .report-image-lightbox img {
+        /* Images and videos are scaled (up or down) by fitReportLightboxMedia()
+           to fill the padded viewer while keeping their shape. */
+        .report-image-lightbox img,
+        .report-image-lightbox video {
             display: block; max-width: 100%; max-height: 100%;
             object-fit: contain; border-radius: 5px;
+        }
+        .report-image-lightbox video { background: #000; }
+        .report-image-lightbox-note {
+            position: absolute; left: 50%; bottom: max(26px, env(safe-area-inset-bottom));
+            transform: translateX(-50%); max-width: calc(100% - 40px);
+            padding: 6px 12px; border-radius: 6px; background: rgba(0,0,0,0.72);
+            color: #fff; font-size: 0.85em; text-align: center; pointer-events: none;
         }
         .report-image-lightbox-close {
             position: absolute; top: max(12px, env(safe-area-inset-top));
@@ -19669,10 +19693,42 @@
         showReportImageLightbox(image.href, 'Approved weather report image', 'Approved report image');
     }
 
-    // Shared in-app image viewer for report photos and road webcam stills.
-    function showReportImageLightbox(imageHref, imageAlt, dialogLabel) {
+    // hls.js is only needed for live webcam video in browsers without built-in
+    // HLS (Safari/iOS play it natively), so it is loaded on first use.
+    let webcamHlsLibraryPromise = null;
+    function loadWebcamHlsLibrary() {
+        if (window.Hls) return Promise.resolve(window.Hls);
+        if (webcamHlsLibraryPromise) return webcamHlsLibraryPromise;
+        webcamHlsLibraryPromise = new Promise(function(resolve, reject) {
+            const script = document.createElement('script');
+            script.src = 'https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js';
+            script.integrity = 'sha384-9v3HcdYrO3D+OPDTjZ40RXocgE4GtXVCd3/mCS62JsM93JXgI1afJVuwjFvsu6ni';
+            script.crossOrigin = 'anonymous';
+            script.onload = function() {
+                if (window.Hls) resolve(window.Hls);
+                else reject(new Error('hls.js did not load'));
+            };
+            script.onerror = function() { reject(new Error('hls.js did not load')); };
+            document.head.appendChild(script);
+        }).catch(function(error) {
+            webcamHlsLibraryPromise = null; // allow a retry on the next open
+            throw error;
+        });
+        return webcamHlsLibraryPromise;
+    }
+
+    // Shared in-app viewer for report photos, road webcam stills and road
+    // webcam live video. Whatever is shown is scaled to fill the viewer
+    // (small images are enlarged) while keeping its shape.
+    // options.videoUrl: optional HLS (.m3u8) stream; imageHref is then the
+    // poster and the fallback picture if the stream cannot be played.
+    function showReportImageLightbox(imageHref, imageAlt, dialogLabel, options) {
         const previous = document.getElementById('report-image-lightbox');
-        if (previous) previous.remove();
+        if (previous) {
+            if (typeof previous._closeLightbox === 'function') previous._closeLightbox();
+            else previous.remove();
+        }
+        const videoUrl = options && options.videoUrl ? String(options.videoUrl) : '';
         const overlay = document.createElement('div');
         overlay.id = 'report-image-lightbox';
         overlay.className = 'report-image-lightbox';
@@ -19682,33 +19738,136 @@
         const close = document.createElement('button');
         close.type = 'button';
         close.className = 'report-image-lightbox-close';
-        close.setAttribute('aria-label', 'Close image');
+        close.setAttribute('aria-label', videoUrl ? 'Close video' : 'Close image');
         close.textContent = '×';
-        const fullImage = document.createElement('img');
-        fullImage.src = imageHref;
-        fullImage.alt = imageAlt || 'Image';
-        fullImage.referrerPolicy = 'no-referrer';
         overlay.appendChild(close);
-        overlay.appendChild(fullImage);
+
+        let media = null;
+        let hls = null;
+        let closed = false;
+
+        // Size the picture/video to the largest box that fits inside the
+        // viewer's padding, enlarging small media as well as shrinking large.
+        function fitMedia() {
+            if (!media || !overlay.isConnected) return;
+            const style = window.getComputedStyle(overlay);
+            const availW = overlay.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+            const availH = overlay.clientHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom);
+            let mediaW = media.videoWidth || media.naturalWidth || 0;
+            let mediaH = media.videoHeight || media.naturalHeight || 0;
+            if (!mediaW || !mediaH) {
+                if (media.tagName !== 'VIDEO') return; // image not loaded yet
+                mediaW = 16; mediaH = 9;                // until the stream reports its size
+            }
+            if (availW <= 0 || availH <= 0) return;
+            const scale = Math.min(availW / mediaW, availH / mediaH);
+            media.style.width = Math.max(1, Math.floor(mediaW * scale)) + 'px';
+            media.style.height = Math.max(1, Math.floor(mediaH * scale)) + 'px';
+        }
+
+        function stopVideo() {
+            if (hls) { try { hls.destroy(); } catch (error) {} hls = null; }
+            if (media && media.tagName === 'VIDEO') {
+                try { media.pause(); media.removeAttribute('src'); media.load(); } catch (error) {}
+            }
+        }
+
+        function showImage() {
+            const fullImage = document.createElement('img');
+            fullImage.alt = imageAlt || 'Image';
+            fullImage.referrerPolicy = 'no-referrer';
+            fullImage.addEventListener('load', fitMedia);
+            fullImage.src = imageHref;
+            if (media) media.replaceWith(fullImage); else overlay.appendChild(fullImage);
+            media = fullImage;
+            fitMedia();
+        }
+
+        function showNote(text) {
+            const note = document.createElement('div');
+            note.className = 'report-image-lightbox-note';
+            note.textContent = text;
+            overlay.appendChild(note);
+        }
+
+        function fallBackToSnapshot() {
+            if (closed || !media || media.tagName !== 'VIDEO') return;
+            stopVideo();
+            showImage();
+            showNote('Live video is unavailable right now. Showing the latest snapshot.');
+        }
+
+        function showVideo() {
+            const video = document.createElement('video');
+            video.controls = true;
+            video.autoplay = true;
+            video.muted = true;
+            video.playsInline = true;
+            video.setAttribute('playsinline', '');
+            video.setAttribute('aria-label', imageAlt || 'Live video');
+            if (imageHref) video.poster = imageHref;
+            video.addEventListener('loadedmetadata', fitMedia);
+            video.addEventListener('resize', fitMedia);
+            overlay.appendChild(video);
+            media = video;
+            const playQuietly = function() {
+                const attempt = video.play();
+                if (attempt && typeof attempt.catch === 'function') attempt.catch(function() {});
+            };
+            if (video.canPlayType('application/vnd.apple.mpegurl')) {
+                // Safari / iOS: built-in HLS.
+                video.addEventListener('error', fallBackToSnapshot);
+                video.src = videoUrl;
+                playQuietly();
+                return;
+            }
+            loadWebcamHlsLibrary().then(function(Hls) {
+                if (closed || media !== video) return;
+                if (!Hls.isSupported()) { fallBackToSnapshot(); return; }
+                hls = new Hls({ liveDurationInfinity: true });
+                hls.on(Hls.Events.MANIFEST_PARSED, playQuietly);
+                hls.on(Hls.Events.ERROR, function(eventName, data) {
+                    if (data && data.fatal) fallBackToSnapshot();
+                });
+                hls.loadSource(videoUrl);
+                hls.attachMedia(video);
+            }).catch(fallBackToSnapshot);
+        }
+
         function closeModal() {
+            if (closed) return;
+            closed = true;
+            stopVideo();
             overlay.remove();
             document.removeEventListener('keydown', onKeyDown);
+            window.removeEventListener('resize', fitMedia);
         }
         function onKeyDown(event) {
             if (event.key === 'Escape') closeModal();
         }
+        overlay._closeLightbox = closeModal;
         close.addEventListener('click', closeModal);
         overlay.addEventListener('click', function(event) {
             if (event.target === overlay) closeModal();
         });
         document.addEventListener('keydown', onKeyDown);
+        window.addEventListener('resize', fitMedia);
         document.body.appendChild(overlay);
+        if (videoUrl) showVideo(); else showImage();
+        fitMedia();
     }
     window.openReportImageModal = openReportImageModal;
 
-    function openWebcamImageModal(imageUrl, label) {
+    // videoUrl is optional: an HLS (.m3u8) live stream for video webcams.
+    function openWebcamImageModal(imageUrl, label, videoUrl) {
         if (!/^https:\/\//i.test(String(imageUrl || ''))) return;
-        showReportImageLightbox(String(imageUrl), label || 'Road webcam image', label || 'Road webcam image');
+        const video = isRoadWebcamVideoUrl(videoUrl) ? String(videoUrl) : '';
+        const fallbackLabel = video ? 'Road webcam live video' : 'Road webcam image';
+        showReportImageLightbox(String(imageUrl), label || fallbackLabel, label || fallbackLabel,
+            video ? { videoUrl: video } : null);
+    }
+    function isRoadWebcamVideoUrl(value) {
+        return /^https:\/\/[^\s?#]+\.m3u8(?:[?#]\S*)?$/i.test(String(value || ''));
     }
     window.openWebcamImageModal = openWebcamImageModal;
 
@@ -20040,7 +20199,7 @@
     }
 
     let lsrVisible = localStorage.getItem('report_lsr_on') === '1';
-    // Road webcams (still images). Default off; Wyoming (WYDOT) and Colorado (CDOT) so far.
+    // Road webcams (still images and live video). Default off; Wyoming (WYDOT) and Colorado (CDOT) so far.
     let webcamLayer = null;
     let webcamVisible = localStorage.getItem('report_webcams_on') === '1';
     let webcamData = null;
@@ -20593,27 +20752,40 @@
                 keyboard: false,
                 title: cam.name || 'Road webcam'
             }).addTo(webcamLayer);
+            let videoCount = 0, imageCount = 0;
             const shots = cam.images.map(function(img) {
                 if (!img || !/^https:\/\//i.test(String(img.url || ''))) return '';
+                const videoUrl = isRoadWebcamVideoUrl(img.video) ? String(img.video) : '';
+                if (videoUrl) videoCount++; else imageCount++;
                 return '<div class="road-webcam-shot">'
                     + (img.label ? '<span>' + escapeHtml(img.label) + '</span>' : '')
                     + '<button type="button" style="padding:0;border:0;background:none;display:block;width:100%;cursor:zoom-in;"'
                     + ' data-webcam-image-url="' + escapeHtml(img.url) + '"'
                     + ' data-webcam-image-label="' + escapeHtml(img.label || cam.name || 'Road webcam') + '"'
-                    + ' aria-label="Enlarge webcam image" title="View image"'
-                    + ' onclick="event.stopPropagation();openWebcamImageModal(this.dataset.webcamImageUrl, this.dataset.webcamImageLabel)">'
+                    + (videoUrl ? ' data-webcam-video-url="' + escapeHtml(videoUrl) + '"' : '')
+                    + (videoUrl
+                        ? ' aria-label="Play live webcam video" title="Play live video"'
+                        : ' aria-label="Enlarge webcam image" title="View image"')
+                    + ' onclick="event.stopPropagation();openWebcamImageModal(this.dataset.webcamImageUrl, this.dataset.webcamImageLabel, this.dataset.webcamVideoUrl)">'
                     + '<img loading="lazy" referrerpolicy="no-referrer" alt="' + escapeHtml(img.label || cam.name || 'Road webcam') + '"'
                     + ' src="' + escapeHtml(img.url) + '"'
                     + ' onerror="this.style.display=\'none\'; this.parentNode.insertAdjacentHTML(\'afterend\', \'&lt;span&gt;Image unavailable&lt;/span&gt;\');">'
+                    + (videoUrl
+                        ? '<span class="road-webcam-live" aria-hidden="true">LIVE</span>'
+                          + '<span class="road-webcam-play" aria-hidden="true">&#9654;</span>'
+                        : '')
                     + '</button></div>';
             }).join('');
+            const countParts = [];
+            if (videoCount) countParts.push(videoCount + ' video' + (videoCount === 1 ? '' : 's'));
+            if (imageCount || !videoCount) countParts.push(imageCount + ' image' + (imageCount === 1 ? '' : 's'));
             registerReportingPopup(marker, {
                 source: 'road-webcams',
                 popupNoun: 'webcam',
                 color: '#4fc3f7',
                 popupKey: ['webcam', cam.state || '', cam.id || '', la, lo].join('|'),
                 title: '&#128247; ' + escapeHtml(cam.name || 'Road webcam'),
-                meta: escapeHtml((cam.source || 'DOT') + ' \u00B7 ' + cam.images.length + ' image' + (cam.images.length === 1 ? '' : 's')),
+                meta: escapeHtml((cam.source || 'DOT') + ' \u00B7 ' + countParts.join(', ')),
                 detail: shots || '<span style="opacity:0.7;">No images available</span>'
             });
         });
