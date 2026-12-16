@@ -18403,6 +18403,8 @@
             // Conversely, a polygon click only groups polygons whose actual
             // geometry contains the clicked coordinate (not just its bounds).
             if (!!entry.isPolygon !== !!sourceEntry.isPolygon) return false;
+            // Road webcams are their own thing: never group them with reports or alerts.
+            if ((entry.source === 'road-webcams') !== (sourceEntry.source === 'road-webcams')) return false;
             if (entry.isPolygon) {
                 return reportingPolygonContainsLatLng(entry.layer, latlng);
             }
@@ -19664,6 +19666,11 @@
         } catch (error) {
             return;
         }
+        showReportImageLightbox(image.href, 'Approved weather report image', 'Approved report image');
+    }
+
+    // Shared in-app image viewer for report photos and road webcam stills.
+    function showReportImageLightbox(imageHref, imageAlt, dialogLabel) {
         const previous = document.getElementById('report-image-lightbox');
         if (previous) previous.remove();
         const overlay = document.createElement('div');
@@ -19671,15 +19678,16 @@
         overlay.className = 'report-image-lightbox';
         overlay.setAttribute('role', 'dialog');
         overlay.setAttribute('aria-modal', 'true');
-        overlay.setAttribute('aria-label', 'Approved report image');
+        overlay.setAttribute('aria-label', dialogLabel || 'Image');
         const close = document.createElement('button');
         close.type = 'button';
         close.className = 'report-image-lightbox-close';
         close.setAttribute('aria-label', 'Close image');
         close.textContent = '×';
         const fullImage = document.createElement('img');
-        fullImage.src = image.href;
-        fullImage.alt = 'Approved weather report image';
+        fullImage.src = imageHref;
+        fullImage.alt = imageAlt || 'Image';
+        fullImage.referrerPolicy = 'no-referrer';
         overlay.appendChild(close);
         overlay.appendChild(fullImage);
         function closeModal() {
@@ -19697,6 +19705,12 @@
         document.body.appendChild(overlay);
     }
     window.openReportImageModal = openReportImageModal;
+
+    function openWebcamImageModal(imageUrl, label) {
+        if (!/^https:\/\//i.test(String(imageUrl || ''))) return;
+        showReportImageLightbox(String(imageUrl), label || 'Road webcam image', label || 'Road webcam image');
+    }
+    window.openWebcamImageModal = openWebcamImageModal;
 
     // NWS alert text can begin with the product's routing codes, for
     // example "WFUS54 KMRX 061724" and/or "TORMRX". They are never part of
@@ -20583,11 +20597,15 @@
                 if (!img || !/^https:\/\//i.test(String(img.url || ''))) return '';
                 return '<div class="road-webcam-shot">'
                     + (img.label ? '<span>' + escapeHtml(img.label) + '</span>' : '')
-                    + '<a href="' + escapeHtml(img.url) + '" target="_blank" rel="noopener noreferrer">'
+                    + '<button type="button" style="padding:0;border:0;background:none;display:block;width:100%;cursor:zoom-in;"'
+                    + ' data-webcam-image-url="' + escapeHtml(img.url) + '"'
+                    + ' data-webcam-image-label="' + escapeHtml(img.label || cam.name || 'Road webcam') + '"'
+                    + ' aria-label="Enlarge webcam image" title="View image"'
+                    + ' onclick="event.stopPropagation();openWebcamImageModal(this.dataset.webcamImageUrl, this.dataset.webcamImageLabel)">'
                     + '<img loading="lazy" referrerpolicy="no-referrer" alt="' + escapeHtml(img.label || cam.name || 'Road webcam') + '"'
                     + ' src="' + escapeHtml(img.url) + '"'
                     + ' onerror="this.style.display=\'none\'; this.parentNode.insertAdjacentHTML(\'afterend\', \'&lt;span&gt;Image unavailable&lt;/span&gt;\');">'
-                    + '</a></div>';
+                    + '</button></div>';
             }).join('');
             registerReportingPopup(marker, {
                 source: 'road-webcams',
