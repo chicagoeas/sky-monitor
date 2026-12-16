@@ -18429,6 +18429,9 @@
             if (!!entry.isPolygon !== !!sourceEntry.isPolygon) return false;
             // Road webcams are their own thing: never group them with reports or alerts.
             if ((entry.source === 'road-webcams') !== (sourceEntry.source === 'road-webcams')) return false;
+            // A webcam thinned out at the current zoom has no dot on the map,
+            // so it must not appear in a neighbouring dot's popup either.
+            if (entry.source === 'road-webcams' && entry.webcamHidden) return false;
             if (entry.isPolygon) {
                 return reportingPolygonContainsLatLng(entry.layer, latlng);
             }
@@ -20207,6 +20210,14 @@
     let webcamLoading = false;
     let webcamRefreshTimer = null;
     const WEBCAM_REFRESH_MS = 15 * 60 * 1000;
+    // Zoom thinning: every camera gets the lowest zoom at which its dot may
+    // appear, so dots stay at least WEBCAM_MIN_SPACING_PX apart when zoomed
+    // out. From WEBCAM_ALL_ZOOM inward every camera is shown.
+    const WEBCAM_ALL_ZOOM = 11;
+    const WEBCAM_MIN_SPACING_PX = 34;
+    const WEBCAM_VIEW_PADDING = 0.25; // draw a little beyond the visible area
+    let webcamItems = [];
+    let webcamRendered = false;
     // Default off unless the user explicitly opted in. The U.S.-only note is
     // informational and never changes this saved preference.
     let spcWpcMdsVisible = localStorage.getItem('report_spc_wpc_mds_on') === '1';
@@ -20737,21 +20748,32 @@
         if (!webcamLayer || !L_ref || !webcamData) return;
         webcamLayer.clearLayers();
         removeReportingPopupEntries('road-webcams');
-        const icon = L_ref.divIcon({
-            className: 'road-webcam-icon',
-            html: '<div class="road-webcam-dot">&#128247;</div>',
-            iconSize: [22, 22],
-            iconAnchor: [11, 11]
-        });
+        webcamItems = [];
+        webcamRendered = true;
+        const makeIcon = function(emoji) {
+            return L_ref.divIcon({
+                className: 'road-webcam-icon',
+                html: '<div class="road-webcam-dot">' + emoji + '</div>',
+                iconSize: [22, 22],
+                iconAnchor: [11, 11]
+            });
+        };
+        const stillIcon = makeIcon('&#128247;'); // still-image camera
+        const videoIcon = makeIcon('&#127909;'); // camera with live video
         webcamData.forEach(function(cam) {
             const la = Number(cam.lat), lo = Number(cam.lon);
             if (!isFinite(la) || !isFinite(lo) || !Array.isArray(cam.images) || !cam.images.length) return;
+            const hasVideo = cam.images.some(function(img) {
+                return !!img && /^https:\/\//i.test(String(img.url || '')) && isRoadWebcamVideoUrl(img.video);
+            });
+            // Not added to the map here: updateRoadWebcamVisibility() draws
+            // only the cameras allowed at the current zoom and in view.
             const marker = L_ref.marker([la, lo], {
                 pane: 'road-webcams',
-                icon: icon,
+                icon: hasVideo ? videoIcon : stillIcon,
                 keyboard: false,
                 title: cam.name || 'Road webcam'
-            }).addTo(webcamLayer);
+            });
             let videoCount = 0, imageCount = 0;
             const shots = cam.images.map(function(img) {
                 if (!img || !/^https:\/\//i.test(String(img.url || ''))) return '';
@@ -20779,22 +20801,112 @@
             const countParts = [];
             if (videoCount) countParts.push(videoCount + ' video' + (videoCount === 1 ? '' : 's'));
             if (imageCount || !videoCount) countParts.push(imageCount + ' image' + (imageCount === 1 ? '' : 's'));
-            registerReportingPopup(marker, {
+            const popupEntry = {
                 source: 'road-webcams',
+                webcamHidden: true,
                 popupNoun: 'webcam',
                 color: '#4fc3f7',
                 popupKey: ['webcam', cam.state || '', cam.id || '', la, lo].join('|'),
-                title: '&#128247; ' + escapeHtml(cam.name || 'Road webcam'),
+                title: (hasVideo ? '&#127909; ' : '&#128247; ') + escapeHtml(cam.name || 'Road webcam'),
                 meta: escapeHtml((cam.source || 'DOT') + ' \u00B7 ' + countParts.join(', ')),
                 detail: shots || '<span style="opacity:0.7;">No images available</span>'
+            };
+            registerReportingPopup(marker, popupEntry);
+            webcamItems.push({
+                marker: marker, entry: popupEntry, lat: la, lon: lo,
+                hasVideo: hasVideo, minZoom: WEBCAM_ALL_ZOOM, shown: false
             });
+        });
+        assignRoadWebcamMinZooms();
+        updateRoadWebcamVisibility();
+    }
+
+    // Give each camera the lowest zoom at which it may appear. Working from
+    // the widest zoom inward, a camera is accepted at a zoom only when no
+    // already-accepted camera is within WEBCAM_MIN_SPACING_PX of it there.
+    // Accepted cameras only move further apart as the map zooms in, so the
+    // spacing holds at every zoom below WEBCAM_ALL_ZOOM.
+    function assignRoadWebcamMinZooms() {
+        const L_ref = window.L;
+        if (!L_ref || !webcamItems.length) return;
+        const crs = L_ref.CRS.EPSG3857;
+        const spacing = WEBCAM_MIN_SPACING_PX;
+        const spacingSq = spacing * spacing;
+        const mapMinZoom = reportingMap && typeof reportingMap.getMinZoom === 'function'
+            ? Number(reportingMap.getMinZoom()) : 0;
+        const startZoom = Math.max(0, Math.floor(isFinite(mapMinZoom) ? mapMinZoom : 0));
+        // Live-video cameras get first claim on a spot, then feed order.
+        const ordered = webcamItems.slice().sort(function(a, b) {
+            return (b.hasVideo ? 1 : 0) - (a.hasVideo ? 1 : 0);
+        });
+        ordered.forEach(function(item) {
+            item.minZoom = WEBCAM_ALL_ZOOM;
+            item._base = crs.latLngToPoint(L_ref.latLng(item.lat, item.lon), 0);
+        });
+        for (let z = startZoom; z < WEBCAM_ALL_ZOOM; z++) {
+            const scale = Math.pow(2, z);
+            const grid = new Map();
+            const cellOf = function(item) {
+                item._x = item._base.x * scale;
+                item._y = item._base.y * scale;
+                item._cx = Math.floor(item._x / spacing);
+                item._cy = Math.floor(item._y / spacing);
+            };
+            const put = function(item) {
+                const key = item._cx + ',' + item._cy;
+                const bucket = grid.get(key);
+                if (bucket) bucket.push(item); else grid.set(key, [item]);
+            };
+            const crowded = function(item) {
+                for (let dx = -1; dx <= 1; dx++) {
+                    for (let dy = -1; dy <= 1; dy++) {
+                        const bucket = grid.get((item._cx + dx) + ',' + (item._cy + dy));
+                        if (!bucket) continue;
+                        for (let i = 0; i < bucket.length; i++) {
+                            const ox = bucket[i]._x - item._x, oy = bucket[i]._y - item._y;
+                            if (ox * ox + oy * oy < spacingSq) return true;
+                        }
+                    }
+                }
+                return false;
+            };
+            ordered.forEach(function(item) {
+                if (item.minZoom < z) { cellOf(item); put(item); }
+            });
+            ordered.forEach(function(item) {
+                if (item.minZoom < z) return;
+                cellOf(item);
+                if (!crowded(item)) { item.minZoom = z; put(item); }
+            });
+        }
+    }
+
+    // Draw only the cameras allowed at the current zoom that are in or near
+    // the visible area. Runs after every pan and zoom.
+    function updateRoadWebcamVisibility() {
+        if (!webcamLayer || !reportingMap || !webcamItems.length) return;
+        let zoom = Number(reportingMap.getZoom());
+        if (!isFinite(zoom)) return;
+        zoom = Math.floor(zoom + 1e-6);
+        let bounds = null;
+        try { bounds = reportingMap.getBounds().pad(WEBCAM_VIEW_PADDING); } catch (e) {}
+        if (!bounds || !bounds.isValid()) return;
+        const showAll = zoom >= WEBCAM_ALL_ZOOM;
+        webcamItems.forEach(function(item) {
+            const show = (showAll || item.minZoom <= zoom) && bounds.contains([item.lat, item.lon]);
+            item.entry.webcamHidden = !show;
+            if (show === item.shown) return;
+            item.shown = show;
+            if (show) webcamLayer.addLayer(item.marker);
+            else webcamLayer.removeLayer(item.marker);
         });
     }
 
     function loadRoadWebcams(force) {
         if (!webcamLayer || !webcamVisible || webcamLoading) return;
         if (!force && webcamData && Date.now() - webcamLoadedAt < WEBCAM_REFRESH_MS) {
-            if (!webcamLayer.getLayers().length) renderRoadWebcams();
+            if (!webcamRendered) renderRoadWebcams();
+            else updateRoadWebcamVisibility();
             return;
         }
         webcamLoading = true;
@@ -29203,6 +29315,7 @@
             // invalidate an in-progress initial render and leave partial data.
         });
         reportingMap.on('zoomend', refreshSingleSiteRadarMarkersForZoom);
+        reportingMap.on('moveend zoomend', updateRoadWebcamVisibility);
 
         // Daytime basemap — preserve the existing CARTO Voyager appearance.
         reportingMapDayBaseLayer = L_ref.tileLayer('https://{s}.basemaps.cartocdn.com/rastertiles/voyager_nolabels/{z}/{x}/{y}{r}.png?key=cb1_2ehr_1_46de56c8f59b2315b9ea2d11', {
