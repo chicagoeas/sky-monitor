@@ -18123,7 +18123,7 @@
         'Fog / Low Visibility':   { src: '/icons/wu/20.svg' },
         'Fog':                    { src: '/icons/wu/20.svg' },
         'Low Visibility':         { emoji: '\uD83D\uDC41\uFE0F' },
-        'Snow Squall':            { src: '/icons/wu/15.svg' },
+        'Snow Squall':            { src: 'https://skymonitor.app/icons/wu/15.svg' },
         'Dust Storm':             { src: '/icons/other/dust-storm.svg' },
         'Other':                  { emoji: '\uD83D\uDCCC' }
     };
@@ -21775,11 +21775,30 @@
             );
         } catch (error) {}
         renderAllAlertsSettingsList();
+        // The Canada switch also governs the short-fused Canadian polygons.
+        if (country === 'CA') {
+            if (enabled) loadReportingMapData();
+            else removeShortFusedCanadaAlertPolygons();
+        }
         renderAllOfficialAlertsOnMap().catch(function(error) {
             console.warn('[SkyMonitor] Official alert map render failed:', error);
         });
     }
     window.setAllOfficialAlertCountryEnabled = setAllOfficialAlertCountryEnabled;
+
+    function removeShortFusedCanadaAlertPolygons() {
+        const isShortFusedCanada = function(entry) {
+            return entry.source === 'environment-canada' && !entry.isAllOfficialAlert;
+        };
+        reportingPopupEntries.filter(isShortFusedCanada).forEach(function(entry) {
+            if (entry.layer && alertPolygonLayer && alertPolygonLayer.hasLayer(entry.layer)) {
+                alertPolygonLayer.removeLayer(entry.layer);
+            }
+        });
+        reportingPopupEntries = reportingPopupEntries.filter(function(entry) {
+            return !isShortFusedCanada(entry);
+        });
+    }
 
     function setAllOfficialAlertTypePreference(country, eventName, enabled) {
         const key = String(eventName || '').toLowerCase();
@@ -30090,6 +30109,8 @@
             previousMapAlerts.forEach(function(entry) {
                 const feedIndex = entry.source === 'environment-canada' ? 0 :
                     (entry.nwsEventName === 'Special Weather Statement' ? 2 : 1);
+                if (entry.source === 'environment-canada' &&
+                    !allOfficialAlertCountryEnabled('CA')) return;
                 if (!alertFeedOk[feedIndex]) {
                     reportingPopupEntries.push(entry);
                     if (entry.layer) entry.layer.addTo(alertPolygonLayer);
@@ -30097,7 +30118,7 @@
             });
             try {
                 var canadaRes = prefetchedAlertFeeds[0];
-                if (canadaRes.ok) {
+                if (canadaRes.ok && allOfficialAlertCountryEnabled('CA')) {
                     var canadaPayload = canadaRes.json();
                     var canadaFeatures = Array.isArray(canadaPayload.features)
                         ? canadaPayload.features : [];
@@ -31190,7 +31211,9 @@
                     'tstm wnd dmg': { icon: 'Wind Damage', color: '#ffeb3b' },
                     'tstm wind dmg': { icon: 'Wind Damage', color: '#ffeb3b' },
                     'tstm wnd gst': { icon: 'Thunderstorm', color: '#ffeb3b' },
-                    'tstm wind gust': { icon: 'Thunderstorm', color: '#ffeb3b' }
+                    'tstm wind gust': { icon: 'Thunderstorm', color: '#ffeb3b' },
+                    'snow squall': { icon: 'Snow Squall', color: '#ffffff' },
+                    'snow squalls': { icon: 'Snow Squall', color: '#ffffff' }
                 };
                 (lsrData.features || []).forEach(function(f) {
                     if (!f.geometry || !f.geometry.coordinates) return;
