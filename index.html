@@ -31614,6 +31614,12 @@
     let mapReportsRequestSeq = 0;
     let mapReportsRetryTimer = null;
     let lsrEmptyResponseStreak = 0;
+    // The feed sometimes answers with only a handful of the reports it had a
+    // moment ago. Remember the last good answer so one short answer is not
+    // trusted until a second download agrees.
+    let lsrLastFeatureCount = -1;
+    let lsrLastHours = 0;
+    let lsrShortResponseStreak = 0;
     function fetchMapReportsJson(url, timeoutMs) {
         const controller = typeof AbortController === 'function' ? new AbortController() : null;
         const timer = setTimeout(function() {
@@ -31643,13 +31649,10 @@
         const historicalTimestampMs = arguments.length ? Number(arguments[0]) : 0;
         const isHistorical = isFinite(historicalTimestampMs) && historicalTimestampMs > 0;
         const showOlder = !!document.getElementById('show-older-reports')?.checked;
-        const lsrHours = showOlder ? 48 : 5;
-        const FRESH_MS = 5 * 3600 * 1000;
-        // The IEM feed filters by when the event happened, but many reports
-        // (snow totals, peak gusts) are sent hours later. The live view always
-        // downloads the 48-hour feed and then keeps a report when either the
-        // event or the NWS product that carried it is recent enough.
-        const LSR_LIVE_FETCH_HOURS = 48;
+        // Normal view: reports whose event happened in the last 6 hours.
+        const REPORT_NORMAL_HOURS = 6;
+        const lsrHours = showOlder ? 48 : REPORT_NORMAL_HOURS;
+        const FRESH_MS = REPORT_NORMAL_HOURS * 3600 * 1000;
         const now = isHistorical ? historicalTimestampMs : Date.now();
         const historicalBucketStartMs = isHistorical
             ? Math.floor(now / HISTORICAL_DATA_CACHE_BUCKET_MS) * HISTORICAL_DATA_CACHE_BUCKET_MS
@@ -31669,7 +31672,7 @@
                         historicalBucketStartMs - lsrHours * 3600 * 1000
                     )) +
                     '&ets=' + encodeURIComponent(_historicalRadarIso(now)) + '&fmt=geojson'
-                : 'https://mesonet.agron.iastate.edu/geojson/lsr.php?hours=' + LSR_LIVE_FETCH_HOURS + '&fmt=geojson';
+                : 'https://mesonet.agron.iastate.edu/geojson/lsr.php?hours=' + lsrHours + '&fmt=geojson';
             const lsrData = isHistorical
                 ? await _fetchHistoricalRadarJson(
                     'iem-lsr:' + lsrHours + ':' + historicalBucketStartMs,
@@ -31693,8 +31696,19 @@
                     lsrEmptyResponseStreak < 1) {
                     lsrEmptyResponseStreak++;
                     keepCurrentLsr = true;
+                } else if (lsrFeatureCount > 0 && lsrLastHours === lsrHours &&
+                    lsrLastFeatureCount >= 10 &&
+                    lsrFeatureCount < lsrLastFeatureCount * 0.5 &&
+                    lsrLayer.getLayers().length && lsrShortResponseStreak < 1) {
+                    lsrShortResponseStreak++;
+                    keepCurrentLsr = true;
                 } else {
                     lsrEmptyResponseStreak = 0;
+                    lsrShortResponseStreak = 0;
+                }
+                if (!keepCurrentLsr) {
+                    lsrLastFeatureCount = lsrFeatureCount;
+                    lsrLastHours = lsrHours;
                 }
                 if (keepCurrentLsr) scheduleMapReportsRetry();
             }
@@ -31730,19 +31744,6 @@
                     if (isHistorical && (!reportDate ||
                         reportDate.getTime() > now ||
                         reportDate.getTime() < now - lsrHours * 3600 * 1000)) return;
-                    if (!isHistorical) {
-                        // product_id starts with the UTC time the report was sent: YYYYMMDDHHmm
-                        const sentMatch = String(props.product_id || '').match(/^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})/);
-                        const sentMs = sentMatch
-                            ? Date.UTC(+sentMatch[1], +sentMatch[2] - 1, +sentMatch[3], +sentMatch[4], +sentMatch[5])
-                            : NaN;
-                        const eventMs = reportDate ? reportDate.getTime() : NaN;
-                        const newestMs = Math.max(
-                            isFinite(eventMs) ? eventMs : -Infinity,
-                            isFinite(sentMs) ? sentMs : -Infinity
-                        );
-                        if (isFinite(newestMs) && now - newestMs > lsrHours * 3600 * 1000) return;
-                    }
                      const rawLsrType = String(props.typetext || props.type || '');
                      const lsrTypeLabel = normalizeIemLsrTypeLabel(rawLsrType);
                      const typeKey = rawLsrType.toLowerCase().replace(/[-_]+/g, ' ').replace(/\s+/g, ' ').trim();
