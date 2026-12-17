@@ -19817,24 +19817,51 @@
                 const attempt = video.play();
                 if (attempt && typeof attempt.catch === 'function') attempt.catch(function() {});
             };
-            if (video.canPlayType('application/vnd.apple.mpegurl')) {
-                // Safari / iOS: built-in HLS.
+            // Play through hls.js wherever the browser can run it. Recent
+            // Chrome and Edge also claim built-in HLS support, but their
+            // built-in player fails on some DOT streams (Indiana's), so the
+            // built-in player is only used when hls.js cannot run (iPhone)
+            // or as a second try after hls.js gives up.
+            const canPlayNatively = !!video.canPlayType('application/vnd.apple.mpegurl');
+            let triedNative = false;
+            const playNatively = function() {
+                triedNative = true;
+                if (hls) { try { hls.destroy(); } catch (error) {} hls = null; }
                 video.addEventListener('error', fallBackToSnapshot);
                 video.src = videoUrl;
                 playQuietly();
+            };
+            const giveUpOnHlsLibrary = function() {
+                if (closed || media !== video) return;
+                if (canPlayNatively && !triedNative) playNatively();
+                else fallBackToSnapshot();
+            };
+            if (!(window.MediaSource || window.ManagedMediaSource)) {
+                giveUpOnHlsLibrary();
                 return;
             }
             loadWebcamHlsLibrary().then(function(Hls) {
                 if (closed || media !== video) return;
-                if (!Hls.isSupported()) { fallBackToSnapshot(); return; }
+                if (!Hls.isSupported()) { giveUpOnHlsLibrary(); return; }
+                let recoveredMediaError = false;
                 hls = new Hls({ liveDurationInfinity: true });
                 hls.on(Hls.Events.MANIFEST_PARSED, playQuietly);
                 hls.on(Hls.Events.ERROR, function(eventName, data) {
-                    if (data && data.fatal) fallBackToSnapshot();
+                    if (!data || !data.fatal) return;
+                    try {
+                        console.warn('[webcam video]', data.type, data.details,
+                            data.response && data.response.code, videoUrl);
+                    } catch (error) {}
+                    // A decode hiccup is usually recoverable once.
+                    if (data.type === Hls.ErrorTypes.MEDIA_ERROR && !recoveredMediaError && hls) {
+                        recoveredMediaError = true;
+                        try { hls.recoverMediaError(); return; } catch (error) {}
+                    }
+                    giveUpOnHlsLibrary();
                 });
                 hls.loadSource(videoUrl);
                 hls.attachMedia(video);
-            }).catch(fallBackToSnapshot);
+            }).catch(giveUpOnHlsLibrary);
         }
 
         function closeModal() {
