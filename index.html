@@ -1947,6 +1947,10 @@
             color: #fff; font-size: 18px; line-height: 1; padding-left: 3px;
             box-sizing: border-box; pointer-events: none;
         }
+        .road-webcam-shot .road-webcam-novideo-thumb {
+            display: block; width: 100%; aspect-ratio: 16 / 9; margin: 0;
+            border-radius: 8px; background: linear-gradient(160deg, #1d2b3a, #0b1e2d);
+        }
         .road-webcam-shot .road-webcam-live {
             position: absolute; left: 6px; top: 6px; margin: 0; padding: 2px 6px;
             border-radius: 4px; background: #d32f2f; color: #fff;
@@ -4129,7 +4133,7 @@
                     <label class="ios-toggle"><input type="checkbox" id="lsr-toggle-cb" onchange="toggleLSR()"><span class="ios-toggle-track"></span></label>
                 </div>
                 <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
-                    <span style="font-size:0.82em; color:#ccc;">&#128247; Road Webcams <span style="color:#8aa0b5; font-size:0.9em;">(WY, CO, IL, IN)</span></span>
+                    <span style="font-size:0.82em; color:#ccc;">&#128247; Road Webcams <span style="color:#8aa0b5; font-size:0.9em;">(WY, CO, IL, IN, WI, MO, IA, MN, AR)</span></span>
                     <label class="ios-toggle"><input type="checkbox" id="webcam-toggle-cb" onchange="toggleRoadWebcams()"><span class="ios-toggle-track"></span></label>
                 </div>
                  <div id="spc-wpc-md-row" style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
@@ -19796,6 +19800,13 @@
         function fallBackToSnapshot() {
             if (closed || !media || media.tagName !== 'VIDEO') return;
             stopVideo();
+            // Video-only cameras (Missouri) have no snapshot to fall back to.
+            if (!imageHref) {
+                media.remove();
+                media = null;
+                showNote('Live video is unavailable right now.');
+                return;
+            }
             showImage();
             showNote('Live video is unavailable right now. Showing the latest snapshot.');
         }
@@ -19889,11 +19900,13 @@
     window.openReportImageModal = openReportImageModal;
 
     // videoUrl is optional: an HLS (.m3u8) live stream for video webcams.
+    // imageUrl may be empty for a video-only camera (Missouri).
     function openWebcamImageModal(imageUrl, label, videoUrl) {
-        if (!/^https:\/\//i.test(String(imageUrl || ''))) return;
         const video = isRoadWebcamVideoUrl(videoUrl) ? String(videoUrl) : '';
+        const hasImage = /^https:\/\//i.test(String(imageUrl || ''));
+        if (!hasImage && !video) return;
         const fallbackLabel = video ? 'Road webcam live video' : 'Road webcam image';
-        showReportImageLightbox(String(imageUrl), label || fallbackLabel, label || fallbackLabel,
+        showReportImageLightbox(hasImage ? String(imageUrl) : '', label || fallbackLabel, label || fallbackLabel,
             video ? { videoUrl: video } : null);
     }
     function isRoadWebcamVideoUrl(value) {
@@ -20229,7 +20242,7 @@
     }
 
     let lsrVisible = localStorage.getItem('report_lsr_on') === '1';
-    // Road webcams (still images and live video). Default off; Wyoming (WYDOT), Colorado (CDOT), Illinois (Travel Midwest / IDOT) and Indiana (INDOT 511) so far.
+    // Road webcams (still images and live video). Default off; Wyoming (WYDOT), Colorado (CDOT), Illinois (Travel Midwest / IDOT), Indiana (INDOT 511), Wisconsin (WisDOT 511), Missouri (MoDOT), Iowa (Iowa DOT 511), Minnesota (MnDOT 511) and Arkansas (ARDOT) so far.
     let webcamLayer = null;
     let webcamVisible = localStorage.getItem('report_webcams_on') === '1';
     let webcamData = null;
@@ -20791,7 +20804,7 @@
             const la = Number(cam.lat), lo = Number(cam.lon);
             if (!isFinite(la) || !isFinite(lo) || !Array.isArray(cam.images) || !cam.images.length) return;
             const hasVideo = cam.images.some(function(img) {
-                return !!img && /^https:\/\//i.test(String(img.url || '')) && isRoadWebcamVideoUrl(img.video);
+                return !!img && isRoadWebcamVideoUrl(img.video);
             });
             // Not added to the map here: updateRoadWebcamVisibility() draws
             // only the cameras allowed at the current zoom and in view.
@@ -20803,22 +20816,28 @@
             });
             let videoCount = 0, imageCount = 0;
             const shots = cam.images.map(function(img) {
-                if (!img || !/^https:\/\//i.test(String(img.url || ''))) return '';
+                if (!img) return '';
                 const videoUrl = isRoadWebcamVideoUrl(img.video) ? String(img.video) : '';
+                // A camera normally has a still picture; a video-only camera
+                // (Missouri) has none and gets a plain "play" tile instead.
+                const stillUrl = /^https:\/\//i.test(String(img.url || '')) ? String(img.url) : '';
+                if (!stillUrl && !videoUrl) return '';
                 if (videoUrl) videoCount++; else imageCount++;
                 return '<div class="road-webcam-shot">'
                     + (img.label ? '<span>' + escapeHtml(img.label) + '</span>' : '')
                     + '<button type="button" style="padding:0;border:0;background:none;display:block;width:100%;cursor:zoom-in;"'
-                    + ' data-webcam-image-url="' + escapeHtml(img.url) + '"'
+                    + ' data-webcam-image-url="' + escapeHtml(stillUrl) + '"'
                     + ' data-webcam-image-label="' + escapeHtml(img.label || cam.name || 'Road webcam') + '"'
                     + (videoUrl ? ' data-webcam-video-url="' + escapeHtml(videoUrl) + '"' : '')
                     + (videoUrl
                         ? ' aria-label="Play live webcam video" title="Play live video"'
                         : ' aria-label="Enlarge webcam image" title="View image"')
                     + ' onclick="event.stopPropagation();openWebcamImageModal(this.dataset.webcamImageUrl, this.dataset.webcamImageLabel, this.dataset.webcamVideoUrl)">'
-                    + '<img loading="lazy" referrerpolicy="no-referrer" alt="' + escapeHtml(img.label || cam.name || 'Road webcam') + '"'
-                    + ' src="' + escapeHtml(img.url) + '"'
-                    + ' onerror="this.style.display=\'none\'; this.parentNode.insertAdjacentHTML(\'afterend\', \'&lt;span&gt;Image unavailable&lt;/span&gt;\');">'
+                    + (stillUrl
+                        ? '<img loading="lazy" referrerpolicy="no-referrer" alt="' + escapeHtml(img.label || cam.name || 'Road webcam') + '"'
+                          + ' src="' + escapeHtml(stillUrl) + '"'
+                          + ' onerror="this.style.display=\'none\'; this.parentNode.insertAdjacentHTML(\'afterend\', \'&lt;span&gt;Image unavailable&lt;/span&gt;\');">'
+                        : '<span class="road-webcam-novideo-thumb" aria-hidden="true"></span>')
                     + (videoUrl
                         ? '<span class="road-webcam-live" aria-hidden="true">LIVE</span>'
                           + '<span class="road-webcam-play" aria-hidden="true">&#9654;</span>'
