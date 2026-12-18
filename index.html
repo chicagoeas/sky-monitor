@@ -2030,6 +2030,50 @@
             object-fit: contain; border-radius: 5px;
         }
         .report-image-lightbox video { background: #000; }
+        /* Live webcam video: no scrubber, just a LIVE tag with play, sound and
+           full screen buttons, so a live stream cannot be scrolled back. */
+        .webcam-live-frame { position: relative; flex: 0 0 auto; line-height: 0; }
+        .webcam-live-frame video { cursor: pointer; }
+        .webcam-live-bar {
+            position: absolute; left: 0; right: 0; bottom: 0; display: flex;
+            align-items: center; gap: 6px; padding: 22px 8px 6px; line-height: 1;
+            border-radius: 0 0 5px 5px; box-sizing: border-box;
+            background: linear-gradient(to top, rgba(0,0,0,0.78), rgba(0,0,0,0));
+        }
+        .webcam-live-bar button {
+            width: 40px; height: 40px; padding: 0; border: 0; border-radius: 50%;
+            display: flex; align-items: center; justify-content: center;
+            background: transparent; color: #fff; cursor: pointer; flex: 0 0 auto;
+        }
+        .webcam-live-bar button:hover,
+        .webcam-live-bar button:focus-visible { background: rgba(255,255,255,0.18); outline: none; }
+        .webcam-live-bar button svg { width: 22px; height: 22px; fill: currentColor; display: block; }
+        .webcam-live-tag {
+            display: inline-flex; align-items: center; gap: 6px; padding: 4px 8px;
+            border-radius: 4px; background: #d32f2f; color: #fff; font-size: 13px;
+            font-weight: 700; letter-spacing: 0.06em; user-select: none;
+        }
+        .webcam-live-tag::before {
+            content: ""; width: 7px; height: 7px; border-radius: 50%; background: #fff;
+        }
+        .webcam-live-tag.is-paused { background: rgba(255,255,255,0.28); }
+        .webcam-live-spacer { flex: 1 1 auto; }
+        .webcam-live-frame:fullscreen {
+            width: 100vw; height: 100vh; display: flex; align-items: center;
+            justify-content: center; background: #000;
+        }
+        .webcam-live-frame:fullscreen video {
+            width: 100% !important; height: 100% !important;
+            max-width: none; max-height: none; border-radius: 0;
+        }
+        .webcam-live-frame:-webkit-full-screen {
+            width: 100vw; height: 100vh; display: flex; align-items: center;
+            justify-content: center; background: #000;
+        }
+        .webcam-live-frame:-webkit-full-screen video {
+            width: 100% !important; height: 100% !important;
+            max-width: none; max-height: none; border-radius: 0;
+        }
         .report-image-lightbox-note {
             position: absolute; left: 50%; bottom: max(26px, env(safe-area-inset-bottom));
             transform: translateX(-50%); max-width: calc(100% - 40px);
@@ -19750,6 +19794,7 @@
         overlay.appendChild(close);
 
         let media = null;
+        let mediaFrame = null; // wrapper around a live video and its LIVE bar
         let hls = null;
         let closed = false;
 
@@ -19785,7 +19830,9 @@
             fullImage.referrerPolicy = 'no-referrer';
             fullImage.addEventListener('load', fitMedia);
             fullImage.src = imageHref;
-            if (media) media.replaceWith(fullImage); else overlay.appendChild(fullImage);
+            const shown = mediaFrame || media;
+            mediaFrame = null;
+            if (shown) shown.replaceWith(fullImage); else overlay.appendChild(fullImage);
             media = fullImage;
             fitMedia();
         }
@@ -19802,7 +19849,8 @@
             stopVideo();
             // Video-only cameras (Missouri) have no snapshot to fall back to.
             if (!imageHref) {
-                media.remove();
+                (mediaFrame || media).remove();
+                mediaFrame = null;
                 media = null;
                 showNote('Live video is unavailable right now.');
                 return;
@@ -19813,7 +19861,11 @@
 
         function showVideo() {
             const video = document.createElement('video');
-            video.controls = true;
+            // The stream is live, so the browser's own player bar (with a
+            // timeline that can be dragged) is not shown. buildLiveBar()
+            // below adds a LIVE tag with play, sound and full screen buttons.
+            video.controls = false;
+            video.setAttribute('controlslist', 'nodownload noplaybackrate');
             video.autoplay = true;
             video.muted = true;
             video.playsInline = true;
@@ -19822,12 +19874,96 @@
             if (imageHref) video.poster = imageHref;
             video.addEventListener('loadedmetadata', fitMedia);
             video.addEventListener('resize', fitMedia);
-            overlay.appendChild(video);
+            const frame = document.createElement('div');
+            frame.className = 'webcam-live-frame';
+            frame.appendChild(video);
+            overlay.appendChild(frame);
             media = video;
+            mediaFrame = frame;
             const playQuietly = function() {
                 const attempt = video.play();
                 if (attempt && typeof attempt.catch === 'function') attempt.catch(function() {});
             };
+            // After a pause the picture is behind; skip ahead to the newest
+            // part of the stream so "LIVE" stays true.
+            const jumpToLive = function() {
+                try {
+                    let target = NaN;
+                    if (hls && typeof hls.liveSyncPosition === 'number') {
+                        target = hls.liveSyncPosition;
+                    } else if (video.seekable && video.seekable.length) {
+                        target = video.seekable.end(video.seekable.length - 1) - 6;
+                    }
+                    if (isFinite(target) && target - video.currentTime > 3) video.currentTime = target;
+                } catch (error) {}
+            };
+            (function buildLiveBar() {
+                const icons = {
+                    play: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>',
+                    pause: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 5h4v14H6zM14 5h4v14h-4z"/></svg>',
+                    soundOff: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9v6h4l5 5V4L7 9H3zm13.6 3 2.7-2.7-1.4-1.4-2.7 2.7-2.7-2.7-1.4 1.4 2.7 2.7-2.7 2.7 1.4 1.4 2.7-2.7 2.7 2.7 1.4-1.4z" transform="translate(1.5 0)"/></svg>',
+                    soundOn: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3A4.5 4.5 0 0 0 14 7.97v8.05A4.5 4.5 0 0 0 16.5 12zM14 3.23v2.06a7 7 0 0 1 0 13.42v2.06a9 9 0 0 0 0-17.54z"/></svg>',
+                    full: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5h5v2H7v3H5zm9 0h5v5h-2V7h-3zM5 14h2v3h3v2H5zm12 0h2v5h-5v-2h3z"/></svg>'
+                };
+                const makeButton = function() {
+                    const button = document.createElement('button');
+                    button.type = 'button';
+                    return button;
+                };
+                const bar = document.createElement('div');
+                bar.className = 'webcam-live-bar';
+                const playButton = makeButton();
+                const liveTag = document.createElement('span');
+                liveTag.className = 'webcam-live-tag';
+                liveTag.textContent = 'LIVE';
+                const spacer = document.createElement('span');
+                spacer.className = 'webcam-live-spacer';
+                const soundButton = makeButton();
+                const fullButton = makeButton();
+                fullButton.innerHTML = icons.full;
+                fullButton.setAttribute('aria-label', 'Full screen');
+                bar.appendChild(playButton);
+                bar.appendChild(liveTag);
+                bar.appendChild(spacer);
+                bar.appendChild(soundButton);
+                bar.appendChild(fullButton);
+                frame.appendChild(bar);
+
+                const refresh = function() {
+                    playButton.innerHTML = video.paused ? icons.play : icons.pause;
+                    playButton.setAttribute('aria-label', video.paused ? 'Play' : 'Pause');
+                    liveTag.classList.toggle('is-paused', video.paused);
+                    soundButton.innerHTML = video.muted ? icons.soundOff : icons.soundOn;
+                    soundButton.setAttribute('aria-label', video.muted ? 'Turn sound on' : 'Turn sound off');
+                };
+                const togglePlay = function() {
+                    if (video.paused) { jumpToLive(); playQuietly(); }
+                    else video.pause();
+                };
+                playButton.addEventListener('click', togglePlay);
+                video.addEventListener('click', togglePlay);
+                soundButton.addEventListener('click', function() { video.muted = !video.muted; });
+                fullButton.addEventListener('click', function() {
+                    const current = document.fullscreenElement || document.webkitFullscreenElement;
+                    try {
+                        if (current) {
+                            if (document.exitFullscreen) document.exitFullscreen();
+                            else if (document.webkitExitFullscreen) document.webkitExitFullscreen();
+                        } else if (frame.requestFullscreen) {
+                            const request = frame.requestFullscreen();
+                            if (request && typeof request.catch === 'function') request.catch(function() {});
+                        } else if (frame.webkitRequestFullscreen) {
+                            frame.webkitRequestFullscreen();
+                        } else if (video.webkitEnterFullscreen) {
+                            video.webkitEnterFullscreen(); // iPhone
+                        }
+                    } catch (error) {}
+                });
+                video.addEventListener('play', refresh);
+                video.addEventListener('pause', refresh);
+                video.addEventListener('volumechange', refresh);
+                refresh();
+            })();
             // Play through hls.js wherever the browser can run it. Recent
             // Chrome and Edge also claim built-in HLS support, but their
             // built-in player fails on some DOT streams (Indiana's), so the
