@@ -2058,6 +2058,10 @@
         }
         .webcam-live-tag.is-paused { background: rgba(255,255,255,0.28); }
         .webcam-live-spacer { flex: 1 1 auto; }
+        /* The bar fades out when the mouse leaves or rests, like a video site. */
+        .webcam-live-bar { transition: opacity 0.25s ease; }
+        .webcam-live-frame.is-idle .webcam-live-bar { opacity: 0; pointer-events: none; }
+        .webcam-live-frame.is-idle video { cursor: none; }
         .webcam-live-frame:fullscreen {
             width: 100vw; height: 100vh; display: flex; align-items: center;
             justify-content: center; background: #000;
@@ -19903,7 +19907,8 @@
                     pause: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 5h4v14H6zM14 5h4v14h-4z"/></svg>',
                     soundOff: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16.5 12c0-1.77-1.02-3.29-2.5-4.03v2.21l2.45 2.45c.03-.2.05-.41.05-.63zm2.5 0c0 .94-.2 1.82-.54 2.64l1.51 1.51C20.63 14.91 21 13.5 21 12c0-4.28-2.99-7.86-7-8.77v2.06c2.89.86 5 3.54 5 6.71zM4.27 3 3 4.27 7.73 9H3v6h4l5 5v-6.73l4.25 4.25c-.67.52-1.42.93-2.25 1.18v2.06c1.38-.31 2.63-.95 3.69-1.81L19.73 21 21 19.73l-9-9L4.27 3zM12 4 9.91 6.09 12 8.18V4z"/></svg>',
                     soundOn: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z"/></svg>',
-                    full: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5h5v2H7v3H5zm9 0h5v5h-2V7h-3zM5 14h2v3h3v2H5zm12 0h2v5h-5v-2h3z"/></svg>'
+                    full: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5h5v2H7v3H5zm9 0h5v5h-2V7h-3zM5 14h2v3h3v2H5zm12 0h2v5h-5v-2h3z"/></svg>',
+                    exitFull: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5h2v5H5V8h3zm6 0h2v3h3v2h-5zM5 14h5v5H8v-3H5zm9 0h5v2h-3v3h-2z"/></svg>'
                 };
                 const makeButton = function() {
                     const button = document.createElement('button');
@@ -19920,8 +19925,6 @@
                 spacer.className = 'webcam-live-spacer';
                 const soundButton = makeButton();
                 const fullButton = makeButton();
-                fullButton.innerHTML = icons.full;
-                fullButton.setAttribute('aria-label', 'Full screen');
                 bar.appendChild(playButton);
                 bar.appendChild(liveTag);
                 bar.appendChild(spacer);
@@ -19935,13 +19938,52 @@
                     liveTag.classList.toggle('is-paused', video.paused);
                     soundButton.innerHTML = video.muted ? icons.soundOff : icons.soundOn;
                     soundButton.setAttribute('aria-label', video.muted ? 'Turn sound on' : 'Turn sound off');
+                    const current = document.fullscreenElement || document.webkitFullscreenElement;
+                    const isFull = current === frame;
+                    fullButton.innerHTML = isFull ? icons.exitFull : icons.full;
+                    fullButton.setAttribute('aria-label', isFull ? 'Exit full screen' : 'Full screen');
                 };
                 const togglePlay = function() {
                     if (video.paused) { jumpToLive(); playQuietly(); }
                     else video.pause();
                 };
+
+                // Hide the bar when the mouse leaves the video or rests for a
+                // few seconds; any movement, tap or key press brings it back.
+                // It stays up while the video is paused.
+                let idleTimer = null;
+                let hiddenWhenPressed = false;
+                const hideBar = function() {
+                    if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+                    if (video.paused) return;
+                    if (bar.contains(document.activeElement)) {
+                        try { document.activeElement.blur(); } catch (error) {}
+                    }
+                    frame.classList.add('is-idle');
+                };
+                const showBar = function() {
+                    frame.classList.remove('is-idle');
+                    if (idleTimer) clearTimeout(idleTimer);
+                    idleTimer = setTimeout(hideBar, 3000);
+                };
+                frame.addEventListener('pointerdown', function() {
+                    hiddenWhenPressed = frame.classList.contains('is-idle');
+                }, true);
+                frame.addEventListener('pointermove', showBar);
+                frame.addEventListener('pointerdown', showBar);
+                frame.addEventListener('keydown', showBar);
+                frame.addEventListener('focusin', showBar);
+                frame.addEventListener('pointerleave', function(event) {
+                    // A finger lifting off a touch screen is not "leaving".
+                    if (event.pointerType === 'mouse') hideBar();
+                });
+
                 playButton.addEventListener('click', togglePlay);
-                video.addEventListener('click', togglePlay);
+                video.addEventListener('click', function(event) {
+                    // On a touch screen the first tap only brings the bar back.
+                    if (hiddenWhenPressed && event.pointerType && event.pointerType !== 'mouse') return;
+                    togglePlay();
+                });
                 soundButton.addEventListener('click', function() { video.muted = !video.muted; });
                 fullButton.addEventListener('click', function() {
                     const current = document.fullscreenElement || document.webkitFullscreenElement;
@@ -19962,7 +20004,12 @@
                 video.addEventListener('play', refresh);
                 video.addEventListener('pause', refresh);
                 video.addEventListener('volumechange', refresh);
+                video.addEventListener('play', showBar);
+                video.addEventListener('pause', showBar);
+                frame.addEventListener('fullscreenchange', function() { refresh(); showBar(); });
+                frame.addEventListener('webkitfullscreenchange', function() { refresh(); showBar(); });
                 refresh();
+                showBar();
             })();
             // Play through hls.js wherever the browser can run it. Recent
             // Chrome and Edge also claim built-in HLS support, but their
