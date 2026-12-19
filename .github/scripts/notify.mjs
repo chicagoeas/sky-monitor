@@ -1,8 +1,12 @@
 // SkyMonitor — GitHub Actions notification runner
 // Reads subscribers from Cloudflare D1 via REST API, sends Web Push notifications
 // for NWS, Environment Canada, MeteoAlarm, and a broad international fallback.
-// Runs every minute via cron-job.org; WPC MPDs are checked on every Actions run
-// and SkyMonitor Custom Alerts are checked once every five Actions runs.
+// Runs every minute via cron-job.org; WPC MPDs and SkyMonitor Custom Alerts
+// are checked on every Actions run.
+//
+// Only one notification run happens at a time: this script and the Cloudflare
+// Worker's every-minute job share a lock in D1 (table notification_run_lock,
+// created automatically), so their runs can never overlap.
 //
 // Required GitHub Actions secrets:
 //   CF_API_TOKEN       — Cloudflare API token with D1:Edit permission
@@ -36,13 +40,12 @@ const SKYMONITOR_WORKER_URL = "https://skymonitor-apis.skymonitor-account.worker
 const WPC_MPD_INDEX_URL = "https://www.wpc.ncep.noaa.gov/metwatch/metwatch_mpd.php";
 const WPC_MPD_BASE_URL  = "https://www.wpc.ncep.noaa.gov/metwatch";
 const WPC_USER_AGENT    = "SkyMonitor-GitHubActions/1.1 (+https://skymonitor.app)";
-const RUN_CUSTOM_ALERTS = new Date().getUTCMinutes() % 5 === 0;
 
 // The MPD catalog is shared by all subscribers during this Actions run.
 // This avoids repeating the same WPC index/page requests once per subscriber.
 let wpcMpdCatalogPromise = null;
-// The active custom-alert feed is shared by all subscribers during the
-// five-minute Actions run. Use the workers.dev hostname because GitHub
+// The active custom-alert feed is fetched once per Actions run and shared
+// by all subscribers. Use the workers.dev hostname because GitHub
 // Actions can be challenged on the api.skymonitor.app custom domain.
 let customAlertsPromise = null;
 
@@ -60,6 +63,182 @@ async function d1Query(sql, params = []) {
     throw new Error("D1 query failed: " + JSON.stringify(data.errors));
   }
   return data.result[0]; // { results: [...], success: true, meta: { changes, ... } }
+}
+
+// ── Shared notification memory ────────────────────────────────
+// This block is kept word-for-word identical in worker.js and notify.mjs so
+// the Cloudflare job and the GitHub job read and write the same records.
+
+const KNOWN_ALERT_FALLBACK_SECONDS = 86400 * 7;
+const KNOWN_ALERT_LIMIT = 500;
+const DISCUSSION_MEMORY_SECONDS = 86400;
+const DISCUSSION_REFRESH_SECONDS = 3600;
+const NWS_ALERT_ID_PREFIX = /^https?:\/\/api\.weather\.gov\/alerts\//i;
+const NOTIFICATION_LOCK_NAME = "push-notifications";
+const NOTIFICATION_LOCK_TABLE_SQL =
+  "CREATE TABLE IF NOT EXISTS notification_run_lock (" +
+  "name TEXT PRIMARY KEY, holder TEXT NOT NULL, expires_at INTEGER NOT NULL)";
+// Takes the lock only when nobody holds it or the holder's time has run out.
+const NOTIFICATION_LOCK_ACQUIRE_SQL =
+  "INSERT INTO notification_run_lock (name, holder, expires_at) VALUES (?1, ?2, ?3) " +
+  "ON CONFLICT(name) DO UPDATE SET holder = excluded.holder, expires_at = excluded.expires_at " +
+  "WHERE notification_run_lock.expires_at <= ?4";
+const NOTIFICATION_LOCK_RELEASE_SQL =
+  "DELETE FROM notification_run_lock WHERE name = ?1 AND holder = ?2";
+
+// The NWS feed names an alert by URL in `id` but by bare identifier in
+// `references`. Compare both in the bare form.
+function normalizeNwsAlertId(value) {
+  return String(value ?? "").trim().replace(NWS_ALERT_ID_PREFIX, "");
+}
+
+// Every name an NWS alert can be remembered under: its own ID and the IDs of
+// the earlier messages it updates or replaces.
+function nwsAlertKeys(alert) {
+  const properties = alert?.properties || {};
+  const keys = [alert?.id, properties.id];
+  for (const reference of properties.references || []) {
+    keys.push(reference?.["@id"], reference?.identifier);
+  }
+  return [...new Set(keys.filter(Boolean).map(normalizeNwsAlertId).filter(Boolean))];
+}
+
+function knownAlertIdIsCustom(id) {
+  return String(id).startsWith("ca:");
+}
+
+// known_alert_ids entries are "ID|EXPIRY_UNIX", or a bare "ID".
+//   • SkyMonitor custom alerts ("ca:") are remembered permanently under their
+//     parent alert, so a new revision can never notify again.
+//   • Everything else is remembered until it expires. Old bare entries get
+//     the fallback lifetime so they clean themselves up.
+function parseKnownAlertEntries(rawList, nowSec) {
+  const byId = new Map();
+  for (const raw of Array.isArray(rawList) ? rawList : []) {
+    const text = String(raw ?? "");
+    if (!text) continue;
+    const pipe = text.lastIndexOf("|");
+    const hasExpiry = pipe > 0 && /^\d+$/.test(text.slice(pipe + 1));
+    let id = hasExpiry ? text.slice(0, pipe) : text;
+    let exp;
+    if (knownAlertIdIsCustom(id)) {
+      id = id.replace(/-R\d+$/i, "");
+      exp = Infinity;
+    } else {
+      exp = hasExpiry
+        ? parseInt(text.slice(pipe + 1), 10)
+        : nowSec + KNOWN_ALERT_FALLBACK_SECONDS;
+      if (!(exp > nowSec)) continue;
+    }
+    const existing = byId.get(id);
+    if (existing) existing.exp = Math.max(existing.exp, exp);
+    else byId.set(id, { id, exp });
+  }
+  return [...byId.values()];
+}
+
+function serializeKnownAlertEntries(entries) {
+  const byId = new Map();
+  for (const entry of entries) {
+    const existing = byId.get(entry.id);
+    if (existing) existing.exp = Math.max(existing.exp, entry.exp);
+    else byId.set(entry.id, { id: entry.id, exp: entry.exp });
+  }
+  const all = [...byId.values()];
+  return [
+    ...all.filter(entry => !knownAlertIdIsCustom(entry.id))
+      .slice(-KNOWN_ALERT_LIMIT)
+      .map(entry => `${entry.id}|${entry.exp}`),
+    ...all.filter(entry => knownAlertIdIsCustom(entry.id)).map(entry => entry.id),
+  ];
+}
+
+function knownAlertExpiry(expires, nowSec) {
+  const ms = expires ? new Date(expires).getTime() : NaN;
+  const sec = Math.floor(ms / 1000);
+  return Number.isFinite(sec) && sec > nowSec
+    ? sec
+    : nowSec + KNOWN_ALERT_FALLBACK_SECONDS;
+}
+
+// last_spc_md / last_wpc_mpd hold "NUMBER:LAST_SEEN_UNIX,…". A discussion
+// number is remembered for a day after it was last seen, so one that drops
+// out of the feed for a moment, or shares the area with another discussion,
+// cannot notify twice. Old bare numbers are read as seen just now.
+function parseDiscussionMemory(value, nowSec) {
+  const memory = new Map();
+  for (const part of String(value ?? "").split(",")) {
+    const [rawNumber, rawSeen] = part.trim().split(":");
+    const number = String(rawNumber || "").replace(/[^0-9]/g, "");
+    if (!number) continue;
+    const seen = parseInt(rawSeen, 10) || nowSec;
+    if (nowSec - seen >= DISCUSSION_MEMORY_SECONDS) continue;
+    memory.set(number, Math.max(seen, memory.get(number) || 0));
+  }
+  return memory;
+}
+
+function serializeDiscussionMemory(memory) {
+  return memory.size > 0
+    ? [...memory].map(([number, seen]) => `${number}:${seen}`).join(",")
+    : null;
+}
+
+// Returns the discussion numbers that have not been notified yet. Numbers
+// already remembered have their last-seen time moved forward (at most once
+// an hour, to avoid a database write on every run).
+function newDiscussionNumbers(memory, currentNumbers, nowSec) {
+  const fresh = [];
+  for (const number of new Set(currentNumbers)) {
+    if (!memory.has(number)) fresh.push(number);
+    else if (nowSec - memory.get(number) >= DISCUSSION_REFRESH_SECONDS) memory.set(number, nowSec);
+  }
+  return fresh;
+}
+
+function discussionNumber(value) {
+  return String(value ?? "").replace(/[^0-9]/g, "");
+}
+
+// Environment Canada re-uses one feature_id per forecast area, so the area
+// alone cannot identify an alert: a second, different alert for the same
+// area needs its own ID. The bulletin ID changes on every update, so it is
+// not used either.
+function environmentCanadaPushIds(feature, index) {
+  const p = feature?.properties || {};
+  const clean = value => String(value ?? "").trim().replace(/[^a-zA-Z0-9_-]/g, "_");
+  const area = clean(p.feature_id || feature?.id || `environment-canada-${index}`);
+  const kind = [p.alert_code, p.alert_type].map(clean).filter(Boolean).join("_") ||
+    clean(p.alert_name_en || p.alert_short_name_en || p.event_type_en || "");
+  return {
+    id: kind ? `ec:${area}:${kind}` : `ec:${area}`,
+    legacyId: `ec:${area}`,
+  };
+}
+// ── End of shared notification memory ─────────────────────────
+
+// ── Run lock ──────────────────────────────────────────────────
+// Longer than the workflow's 4-minute timeout, so a run that is killed
+// cannot hold the lock for long, and a run that is alive never loses it.
+const RUN_LOCK_SECONDS = 300;
+const RUN_LOCK_HOLDER = `github:${process.env.GITHUB_RUN_ID || "local"}:${webcrypto.randomUUID()}`;
+
+async function acquireRunLock() {
+  const nowSec = Math.floor(Date.now() / 1000);
+  await d1Query(NOTIFICATION_LOCK_TABLE_SQL);
+  const result = await d1Query(
+    NOTIFICATION_LOCK_ACQUIRE_SQL,
+    [NOTIFICATION_LOCK_NAME, RUN_LOCK_HOLDER, nowSec + RUN_LOCK_SECONDS, nowSec],
+  );
+  return (result?.meta?.changes || 0) > 0;
+}
+
+async function releaseRunLock() {
+  try {
+    await d1Query(NOTIFICATION_LOCK_RELEASE_SQL, [NOTIFICATION_LOCK_NAME, RUN_LOCK_HOLDER]);
+  } catch (err) {
+    console.warn(`[SkyMonitor] Could not release the run lock: ${err.message}`);
+  }
 }
 
 // ── Web Push crypto helpers (RFC 8291 / aes128gcm) ─────────────
@@ -185,23 +364,82 @@ async function buildPushRequest(subscription, payload, vapid, contactEmail) {
 }
 
 // ── Dead-subscription detector ────────────────────────────────
-// Returns true when a push response means the subscription can never
-// be used again with the current VAPID key and should be deleted.
-//   410 / 404 — browser unsubscribed or endpoint gone
-//   403 BadJwtToken / ExpiredJwtToken — Apple (and some others) reject
-//     when the VAPID key in k= doesn't match the key used at subscribe-time.
-//     Re-subscribing the user with the current VAPID key is the only fix.
+// A push response can end a subscription in two different ways:
+//   • gone         — 410 / 404: the browser unsubscribed or the endpoint no
+//                    longer exists. Always safe to delete.
+//   • key mismatch — 403 BadJwtToken / ExpiredJwtToken / InvalidJwt, or
+//                    400 VapidPkHashMismatch: the push service rejected the
+//                    VAPID key. That is the subscription's fault ONLY if the
+//                    key itself is good; if the key is wrong, every single
+//                    subscriber answers this way. So these are deleted only
+//                    after the same push service accepted a push signed with
+//                    the current key during this run.
 
-function isDeadSubscription(status, bodyText) {
-  if (status === 410 || status === 404) return true;
-  if (status === 400 && (bodyText || "").toLowerCase().includes("vapidpkhashmismatch")) {
-    return true;
-  }
+function isGoneSubscription(status) {
+  return status === 410 || status === 404;
+}
+
+function isKeyMismatch(status, bodyText) {
+  const lc = (bodyText || "").toLowerCase();
+  if (status === 400) return lc.includes("vapidpkhashmismatch");
   if (status === 403) {
-    const lc = (bodyText || "").toLowerCase();
-    if (lc.includes("badjwttoken") || lc.includes("expiredjwttoken") || lc.includes("invalidjwt")) return true;
+    return lc.includes("badjwttoken") || lc.includes("expiredjwttoken") || lc.includes("invalidjwt");
   }
   return false;
+}
+
+function pushServiceOf(endpoint) {
+  try { return new URL(endpoint).origin; } catch { return "unknown"; }
+}
+
+const provenPushServices = new Set();          // services that accepted the current key this run
+const keyMismatchSubscriptions = new Map();    // endpoint → { service, label }
+
+// Sends one push. Returns:
+//   "sent"     — accepted by the push service
+//   "gone"     — subscription deleted (410 / 404)
+//   "mismatch" — key rejected; kept for now, see removeProvenKeyMismatches()
+//   "failed"   — anything else; the caller retries on the next run
+async function sendPush(row, subscription, payload, label) {
+  const service = pushServiceOf(row.endpoint);
+  try {
+    const req     = await buildPushRequest(subscription, payload, vapid, VAPID_EMAIL);
+    const res     = await fetch(req.url, req.init);
+    const rawBody = res.ok ? "" : await res.text().catch(() => "");
+    console.log(`[SkyMonitor] push "${label}" → HTTP ${res.status}${rawBody ? ` — ${rawBody.slice(0, 300)}` : ""}`);
+    if (res.ok || res.status === 201) {
+      provenPushServices.add(service);
+      return "sent";
+    }
+    if (isGoneSubscription(res.status)) {
+      await d1Query("DELETE FROM push_subscriptions WHERE endpoint = ?", [row.endpoint]);
+      return "gone";
+    }
+    if (isKeyMismatch(res.status, rawBody)) {
+      keyMismatchSubscriptions.set(row.endpoint, { service, label: `Subscriber #${row.id}` });
+      console.warn(`[SkyMonitor] ⚠️  ${service} rejected the VAPID key for Subscriber #${row.id}. Not deleting unless the key is proven good with ${service} in this run.`);
+      return "mismatch";
+    }
+  } catch (err) {
+    console.warn(`[SkyMonitor] push error: ${err.message}`);
+  }
+  return "failed";
+}
+
+// Called once at the end of the run.
+async function removeProvenKeyMismatches() {
+  for (const [endpoint, { service, label }] of keyMismatchSubscriptions) {
+    if (provenPushServices.has(service)) {
+      console.warn(`[SkyMonitor] ${label}: registered with a different VAPID key (the current key works with ${service}). Deleting; the user must re-subscribe.`);
+      try {
+        await d1Query("DELETE FROM push_subscriptions WHERE endpoint = ?", [endpoint]);
+      } catch (err) {
+        console.warn(`[SkyMonitor] Could not delete ${label}: ${err.message}`);
+      }
+    } else {
+      console.warn(`[SkyMonitor] ${label}: key rejected by ${service}, but no push to ${service} succeeded in this run, so the key itself may be wrong. Subscription kept.`);
+    }
+  }
 }
 
 const METEOALARM_NOTIFICATION_COUNTRIES = new Set([
@@ -319,11 +557,11 @@ async function fetchEnvironmentCanadaPushAlerts(lat, lon) {
       const event = String(rawEvent)
         .replace(/\s*\(\s*(warning|watch|advisory|statement|alert)\s*\)\s*$/i, " $1")
         .replace(/\s+/g, " ").trim();
-      const id = String(p.feature_id || feature.id || `environment-canada-${index}`)
-        .replace(/[^a-zA-Z0-9_-]/g, "_");
+      const { id, legacyId } = environmentCanadaPushIds(feature, index);
       return {
         provider: "environment-canada",
-        id: `ec:${id}`,
+        id,
+        legacyId,
         properties: {
           event,
           headline: p.alert_name_en || p.alert_short_name_en || event,
@@ -426,33 +664,6 @@ function customAlertId(feature) {
   if (!raw) return null;
   const stableId = String(raw).replace(/-R\d+$/i, "");
   return `ca:${stableId.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
-}
-
-function customAlertKnownId(value) {
-  const text = String(value ?? "");
-  const pipe = text.lastIndexOf("|");
-  const id = pipe >= 0 ? text.slice(0, pipe) : text;
-  if (!id.startsWith("ca:")) return id;
-  // Migrate old entries such as ca:<alert>-R1|<expiry> to the permanent
-  // parent-alert key. Custom alert records must never expire.
-  return id.replace(/-R\d+$/i, "");
-}
-
-function isCustomKnownId(value) {
-  return customAlertKnownId(value).startsWith("ca:");
-}
-
-function mergeKnownAlertIds(values) {
-  const unique = [...new Set(values.map(value => {
-    const text = String(value);
-    return isCustomKnownId(text) ? customAlertKnownId(text) : text;
-  }))];
-  // Keep every custom-alert key permanently. Only non-custom provider IDs
-  // participate in the existing rolling retention limit.
-  return [
-    ...unique.filter(value => !isCustomKnownId(value)).slice(-500),
-    ...unique.filter(isCustomKnownId),
-  ];
 }
 
 function customAlertIsActive(feature, now = Date.now()) {
@@ -864,6 +1075,19 @@ async function fetchDirectWpcMpds(lat, lon) {
   }
 }
 
+// Every matching feature, not just the first one, so overlapping discussions
+// are all counted. Returns undefined when the lookup itself failed.
+async function fetchArcGISAll(url) {
+  try {
+    const res = await fetch(url, { signal: AbortSignal.timeout(6000) });
+    if (!res.ok) return undefined;
+    const data = await res.json();
+    if (!Array.isArray(data?.features)) return undefined;
+    return data.features.map(feature => feature?.attributes || {});
+  } catch {}
+  return undefined;
+}
+
 // ── SPC/WPC check ─────────────────────────────────────────────
 
 async function checkSPCAndWPC(row, vapid) {
@@ -908,18 +1132,22 @@ async function checkSPCAndWPC(row, vapid) {
     }
   }
 
+  // Discussions: every one covering the point is counted (not only the first
+  // the map service lists), and each number is remembered for a day.
+  const nowSecDisc = Math.floor(Date.now() / 1000);
+  let mdMemory = null;
   if (prefs.spcMdEnabled) {
-    const attrs = await fetchArcGIS(`${BASE}/outlooks/spc_mesoscale_discussion/MapServer/0/query?${geo}`);
-    if (attrs === undefined) {
+    mdMemory = parseDiscussionMemory(row.last_spc_md, nowSecDisc);
+    const mdList = await fetchArcGISAll(`${BASE}/outlooks/spc_mesoscale_discussion/MapServer/0/query?${geo}`);
+    if (mdList === undefined) {
       console.log("[SkyMonitor] SPC MD: ArcGIS fetch failed — skipping, preserving dedup state");
     } else {
-      const mdName = attrs ? (attrs.Name || attrs.name || attrs.MD_NUM) : null;
-      const mdNum  = mdName ? String(mdName).replace(/[^0-9]/g, "") : null;
-      console.log(`[SkyMonitor] SPC MD: current=${mdNum ?? "none"}, last=${row.last_spc_md ?? "none"}`);
-      if (mdNum && mdNum !== row.last_spc_md) {
-        notifs.push({ ...buildSPCMDNotif(mdNum), tag: `spc-md-${mdNum}`, _updateKey: "last_spc_md", _updateVal: mdNum });
-      } else if (mdNum !== null) {
-        updates.last_spc_md = mdNum;
+      const mdNums = [...new Set(mdList
+        .map(attrs => discussionNumber(attrs.Name || attrs.name || attrs.MD_NUM))
+        .filter(Boolean))];
+      console.log(`[SkyMonitor] SPC MD: current=[${mdNums.join(",")}], remembered=[${[...mdMemory.keys()].join(",")}]`);
+      for (const mdNum of newDiscussionNumbers(mdMemory, mdNums, nowSecDisc)) {
+        notifs.push({ ...buildSPCMDNotif(mdNum), tag: `spc-md-${mdNum}`, _updateKey: "_md", _updateVal: mdNum });
       }
     }
   }
@@ -948,41 +1176,24 @@ async function checkSPCAndWPC(row, vapid) {
     }
   }
 
+  let mpdMemory = null;
   if (prefs.wpcMpdEnabled) {
-    let currentMpdNums = [];
-    let mpdFetchOk = false;
+    mpdMemory = parseDiscussionMemory(row.last_wpc_mpd, nowSecDisc);
     const mpdResult = await fetchDirectWpcMpds(productCoords.lat, productCoords.lon);
-    if (mpdResult.ok) {
-      currentMpdNums = mpdResult.mpds
-        .map(m => String(m.id).replace(/[^0-9]/g, ""))
-        .filter(Boolean);
-      mpdFetchOk = true;
-    }
-
-    const lastKnown = row.last_wpc_mpd ? String(row.last_wpc_mpd).split(",").filter(Boolean) : [];
-    console.log(`[SkyMonitor] WPC MPD: current=[${currentMpdNums.join(",")}], last=[${lastKnown.join(",")}], fetchOk=${mpdFetchOk}`);
-    if (!mpdFetchOk) {
-      console.log("[SkyMonitor] WPC MPD: fetch failed — skipping update to preserve deduplication state");
-      updates._mpdCurrent   = lastKnown;
-      updates._mpdLastKnown = lastKnown;
+    if (!mpdResult.ok) {
+      console.log("[SkyMonitor] WPC MPD: fetch failed — skipping, preserving dedup state");
     } else {
-      for (const mpdNum of currentMpdNums) {
-        if (!lastKnown.includes(mpdNum))
-          notifs.push({ ...buildWPCMPDNotif(mpdNum), tag: `wpc-mpd-${mpdNum}`, _updateKey: "_mpd", _updateVal: mpdNum });
+      const currentMpdNums = [...new Set(mpdResult.mpds
+        .map(m => discussionNumber(m.id))
+        .filter(Boolean))];
+      console.log(`[SkyMonitor] WPC MPD: current=[${currentMpdNums.join(",")}], remembered=[${[...mpdMemory.keys()].join(",")}]`);
+      for (const mpdNum of newDiscussionNumbers(mpdMemory, currentMpdNums, nowSecDisc)) {
+        notifs.push({ ...buildWPCMPDNotif(mpdNum), tag: `wpc-mpd-${mpdNum}`, _updateKey: "_mpd", _updateVal: mpdNum });
       }
-      if (currentMpdNums.length === 0) updates.last_wpc_mpd = null;
-      updates._mpdCurrent   = currentMpdNums;
-      updates._mpdLastKnown = lastKnown;
     }
   }
 
-  const mpdCurrentNums = updates._mpdCurrent  || [];
-  const mpdLastKnown   = updates._mpdLastKnown || [];
-  delete updates._mpdCurrent;
-  delete updates._mpdLastKnown;
-
-  const confirmedUpdates  = {};
-  const successfulMpdNums = new Set();
+  const confirmedUpdates = {};
 
   for (const notif of notifs) {
     const payload = JSON.stringify({
@@ -991,27 +1202,26 @@ async function checkSPCAndWPC(row, vapid) {
       badge: "https://cdn-icons-png.flaticon.com/512/1779/1779927.png",
       tag: notif.tag, url: "/sky-monitor/",
     });
-    try {
-      const req     = await buildPushRequest(subscription, payload, vapid, VAPID_EMAIL);
-      const res     = await fetch(req.url, req.init);
-      const rawBody = res.ok ? "" : await res.text().catch(() => "");
-      if (isDeadSubscription(res.status, rawBody)) {
-        if (res.status === 403) console.warn("[SkyMonitor] ⚠️  VAPID key mismatch (Apple) — subscription registered with a different key. Deleting; user must re-subscribe.");
-        await d1Query("DELETE FROM push_subscriptions WHERE endpoint = ?", [row.endpoint]);
-        return;
-      }
-      if (res.ok || res.status === 201) {
-        if (notif._updateKey === "_mpd") successfulMpdNums.add(notif._updateVal);
-        else if (notif._updateKey)       confirmedUpdates[notif._updateKey] = notif._updateVal;
-      }
-    } catch {}
+    const outcome = await sendPush(row, subscription, payload, notif.title);
+    if (outcome === "gone" || outcome === "mismatch") return;
+    if (outcome === "sent") {
+      // A discussion number is remembered only once its push went through,
+      // so a failed send is retried on the next run.
+      if (notif._updateKey === "_md")       mdMemory.set(notif._updateVal, nowSecDisc);
+      else if (notif._updateKey === "_mpd") mpdMemory.set(notif._updateVal, nowSecDisc);
+      else if (notif._updateKey)            confirmedUpdates[notif._updateKey] = notif._updateVal;
+    }
     await new Promise(r => setTimeout(r, 50));
   }
 
-  if (mpdCurrentNums.length > 0) {
-    const newKnown = mpdCurrentNums.filter(id => mpdLastKnown.includes(id) || successfulMpdNums.has(id));
-    confirmedUpdates.last_wpc_mpd = newKnown.length > 0 ? newKnown.join(",") : null;
-    delete updates.last_wpc_mpd;
+  // Write the discussion memory back only when it changed.
+  if (mdMemory) {
+    const stored = serializeDiscussionMemory(mdMemory);
+    if (stored !== (row.last_spc_md || null)) confirmedUpdates.last_spc_md = stored;
+  }
+  if (mpdMemory) {
+    const stored = serializeDiscussionMemory(mpdMemory);
+    if (stored !== (row.last_wpc_mpd || null)) confirmedUpdates.last_wpc_mpd = stored;
   }
 
   const allUpdates = { ...updates, ...confirmedUpdates };
@@ -1029,7 +1239,7 @@ async function checkSPCAndWPC(row, vapid) {
 // ── Main ──────────────────────────────────────────────────────
 
 console.log(`[SkyMonitor] Starting — ${new Date().toISOString()}`);
-console.log(`[SkyMonitor] Custom alerts: ${RUN_CUSTOM_ALERTS ? "enabled for this run" : "skipped (runs every 5 minutes)"}`);
+console.log("[SkyMonitor] Custom alerts: checked on every run");
 
 // ── Cross-check: Worker-served key vs GitHub secret ───────────
 // The subscription is registered with whatever key the Worker serves at
@@ -1106,27 +1316,68 @@ const vapid = await importVapidKeys(VAPID_PUB, VAPID_PRIV);
   }
 }
 
-const { results: rows } = await d1Query("SELECT * FROM push_subscriptions");
-console.log(`[SkyMonitor] ${rows.length} subscriber(s)`);
+// ── One run at a time (shared with the Cloudflare Worker job) ──
+if (!(await acquireRunLock())) {
+  console.log("[SkyMonitor] Another notification run is still in progress — skipping this run.");
+  process.exit(0);
+}
 
-for (const row of rows) {
+const ALERT_ICON = "https://cdn-icons-png.flaticon.com/512/1779/1779927.png";
+
+async function processSubscriber(row) {
   const subscriberLabel = `Subscriber #${row.id}`;
-  const knownIds = JSON.parse(row.known_alert_ids || "[]");
-  const prefs    = parsePushPreferences(row.prefs);
+  const prefs = parsePushPreferences(row.prefs);
+  const subscription = JSON.parse(row.subscription);
 
   // Diagnostic: show subscription fingerprint so we can verify a re-subscribe landed
-  try {
-    const sub = JSON.parse(row.subscription);
-    const p256 = (sub?.keys?.p256dh || "").slice(-12);
-    const auth = (sub?.keys?.auth   || "").slice(-8);
+  {
+    const p256 = (subscription?.keys?.p256dh || "").slice(-12);
+    const auth = (subscription?.keys?.auth   || "").slice(-8);
     console.log(`[SkyMonitor] ${subscriberLabel} endpoint=...${row.endpoint.slice(-30)}  p256dh=...${p256}  auth=...${auth}`);
-  } catch {}
+  }
 
-  // ── NWS alerts ────────────────────────────────────────────
-  let subDeleted = false;
-  let nwsPointQuerySucceeded = false;
+  // Alerts this subscriber was already notified about. Regular alerts are
+  // remembered until they expire; SkyMonitor custom alerts are remembered
+  // permanently under their parent alert. NWS, international and custom
+  // alerts all share this one list, read once and written once.
+  const nowSec = Math.floor(Date.now() / 1000);
+  let rawKnown = [];
+  try { rawKnown = JSON.parse(row.known_alert_ids || "[]"); } catch { /* treat as empty */ }
+  if (!Array.isArray(rawKnown)) rawKnown = [];
+  const known = parseKnownAlertEntries(rawKnown, nowSec);
+  const knownKeys = new Set(known.map(entry => normalizeNwsAlertId(entry.id)));
+  const rememberAlert = (id, expires) => {
+    known.push({ id, exp: knownAlertExpiry(expires, nowSec) });
+    knownKeys.add(normalizeNwsAlertId(id));
+  };
+
+  let stopped = false;   // no more pushes to this subscriber in this run
+  let gone = false;      // subscription row was deleted
+
+  // Sends the alerts in order and remembers each one only after a confirmed
+  // send, so a failed push is retried on the next run.
+  const sendAlerts = async (alerts, buildNotification, url) => {
+    for (const alert of alerts) {
+      if (knownKeys.has(normalizeNwsAlertId(alert.id))) continue; // listed twice in this run
+      const { title, body } = buildNotification(alert.properties);
+      const payload = JSON.stringify({
+        title, body, icon: ALERT_ICON, badge: ALERT_ICON, tag: alert.id, url,
+      });
+      const outcome = await sendPush(row, subscription, payload, alert.properties?.event || title);
+      if (outcome === "sent") rememberAlert(alert.id, alert.properties?.expires);
+      if (outcome === "gone") gone = true;
+      if (outcome === "gone" || outcome === "mismatch") { stopped = true; return; }
+      await new Promise(r => setTimeout(r, 50));
+    }
+  };
+
   if (prefs.alertEnabled !== false) {
+    // ── NWS alerts ──────────────────────────────────────────
     let alerts = [];
+    // True only when the NWS itself says the point is outside its coverage.
+    // A timeout or server error is NOT that, and must not switch a U.S.
+    // subscriber over to the international fallback.
+    let nwsOutOfBounds = false;
     try {
       const nwsRes = await fetch(
         `https://api.weather.gov/alerts/active?point=${row.lat},${row.lon}`,
@@ -1134,270 +1385,124 @@ for (const row of rows) {
       );
       console.log(`[SkyMonitor] NWS API → HTTP ${nwsRes.status} for ${subscriberLabel}`);
       if (nwsRes.ok) {
-        nwsPointQuerySucceeded = true;
         alerts = (await nwsRes.json()).features ?? [];
         console.log(`[SkyMonitor] ${alerts.length} active alert(s): ${alerts.map(a => a.properties?.event).join(", ") || "none"}`);
+      } else if (nwsRes.status === 400) {
+        const problem = await nwsRes.text().catch(() => "");
+        nwsOutOfBounds = /out of bounds/i.test(problem);
       }
     } catch (err) {
       console.warn(`[SkyMonitor] NWS fetch error: ${err.message}`);
     }
 
-    const currentIds    = alerts.map(a => a.id);
-    console.log(`[SkyMonitor] known IDs: ${knownIds.length}, current IDs: ${currentIds.length}`);
+    console.log(`[SkyMonitor] remembered alerts: ${known.length}, current NWS alerts: ${alerts.length}`);
+    // New = not already notified, and not an update/replacement of an
+    // already-notified alert. nwsAlertKeys() puts the alert's own ID and its
+    // `references` into one format, so the two can match.
+    const newAlerts = alerts.filter(a => {
+      const p = a.properties ?? {}, evt = (p.event || "").toLowerCase();
+      if (nwsAlertKeys(a).some(key => knownKeys.has(key))) return false;
+      return p.messageType === "Alert" && p.status === "Actual" && !evt.includes("expir");
+    });
     const importantTypes = [
       "tornado warning","tornado watch","severe thunderstorm warning","severe thunderstorm watch",
       "flash flood warning","flash flood emergency","flash flood watch","extreme wind",
       "hurricane warning","storm surge warning","blizzard warning","snow squall warning",
       "ice storm warning","tsunami warning","dust storm warning",
     ];
-    const newAlerts = alerts.filter(a => {
-      const p = a.properties ?? {}, evt = (p.event || "").toLowerCase();
-      return !knownIds.includes(a.id) && p.messageType === "Alert" && p.status === "Actual" && !evt.includes("expir");
-    });
     const filteredAlerts = (prefs.alertType === "important")
       ? newAlerts.filter(a => importantTypes.some(t => (a.properties?.event || "").toLowerCase().includes(t)))
       : newAlerts;
     console.log(`[SkyMonitor] new alerts: ${newAlerts.length}, after filter: ${filteredAlerts.length}`);
 
-    const sentAlertIds = new Set();
+    await sendAlerts(filteredAlerts, buildAlertNotification, "/sky-monitor/");
 
-    for (const alert of filteredAlerts) {
-      const { title, body } = buildAlertNotification(alert.properties);
-      const payload = JSON.stringify({
-        title, body,
-        icon: "https://cdn-icons-png.flaticon.com/512/1779/1779927.png",
-        badge: "https://cdn-icons-png.flaticon.com/512/1779/1779927.png",
-        tag: alert.id, url: "/sky-monitor/",
-      });
-      try {
-        const req     = await buildPushRequest(JSON.parse(row.subscription), payload, vapid, VAPID_EMAIL);
-        const res     = await fetch(req.url, req.init);
-        const rawBody = res.ok ? "" : await res.text().catch(() => "");
-        console.log(`[SkyMonitor] alert push "${alert.properties?.event}" → HTTP ${res.status}${rawBody ? ` — ${rawBody}` : ""}`);
-        if (isDeadSubscription(res.status, rawBody)) {
-          if (res.status === 403) console.warn("[SkyMonitor] ⚠️  VAPID key mismatch (Apple) — subscription registered with a different key. Deleting; user must re-subscribe with the current VAPID key.");
-          await d1Query("DELETE FROM push_subscriptions WHERE endpoint = ?", [row.endpoint]);
-          subDeleted = true; break;
-        }
-        if (res.ok || res.status === 201) sentAlertIds.add(alert.id);
-      } catch (err) { console.warn("[SkyMonitor] push error:", err.message); }
-      await new Promise(r => setTimeout(r, 50));
-    }
-
-    if (!subDeleted) {
-      const newKnown     = mergeKnownAlertIds([
-        ...knownIds.filter(isCustomKnownId),
-        ...knownIds.filter(id => currentIds.includes(id)),
-        ...sentAlertIds,
+    // ── Environment Canada / MeteoAlarm / broad international fallback ──
+    if (!stopped) {
+      const [canadaResult, meteoResult] = await Promise.allSettled([
+        fetchEnvironmentCanadaPushAlerts(row.lat, row.lon),
+        fetchMeteoAlarmPushAlerts(row.lat, row.lon),
       ]);
-      const knownChanged = newKnown.length !== knownIds.length || newKnown.some(id => !knownIds.includes(id));
-      if (knownChanged) {
-        await d1Query(
-          "UPDATE push_subscriptions SET known_alert_ids = ?, updated_at = datetime('now') WHERE endpoint = ?",
-          [JSON.stringify(newKnown), row.endpoint]
-        );
-      }
-    }
-  }
-
-  // ── Environment Canada / MeteoAlarm / broad international fallback ──
-  if (!subDeleted && prefs.alertEnabled !== false) {
-    const [canadaResult, meteoResult] = await Promise.allSettled([
-      fetchEnvironmentCanadaPushAlerts(row.lat, row.lon),
-      fetchMeteoAlarmPushAlerts(row.lat, row.lon),
-    ]);
-    let providerAlerts = [
-      ...(canadaResult.status === "fulfilled" ? canadaResult.value : []),
-      ...(meteoResult.status === "fulfilled" ? meteoResult.value : []),
-    ];
-    if (!nwsPointQuerySucceeded && providerAlerts.length === 0) {
-      providerAlerts = await fetchPiratePushAlerts(row.lat, row.lon);
-    }
-
-    // Re-read after the NWS block so a successful NWS send and international
-    // send in the same run share one deduplication state.
-    let rawKnown = knownIds;
-    try {
-      const latest = await d1Query(
-        "SELECT known_alert_ids FROM push_subscriptions WHERE endpoint = ?",
-        [row.endpoint],
-      );
-      rawKnown = JSON.parse(latest?.results?.[0]?.known_alert_ids || "[]");
-    } catch (err) {
-      console.warn(`[SkyMonitor] Could not refresh known alert IDs: ${err.message}`);
-    }
-
-    const nowSec = Math.floor(Date.now() / 1000);
-    const knownParsed = rawKnown.map(raw => {
-      const text = String(raw);
-      const pipe = text.lastIndexOf("|");
-      if (pipe < 0) return { raw: text, id: text, exp: Infinity };
-      return {
-        raw: text,
-        id: text.slice(0, pipe),
-        exp: parseInt(text.slice(pipe + 1), 10) || Infinity,
-      };
-    }).filter(entry => entry.exp > nowSec);
-    const knownSet = new Set(knownParsed.map(entry => entry.id));
-    const newAlerts = providerAlerts.filter(alert => {
-      if (knownSet.has(alert.id)) return false;
-      if (knownSet.has(String(alert.id).replace(/^(?:ec|ma|pw):/, ""))) return false;
-      return alert.properties?.messageType === "Alert" &&
-        alert.properties?.status === "Actual" &&
-        !String(alert.properties?.event || "").toLowerCase().includes("expir");
-    });
-    const filteredAlerts = prefs.alertType === "important"
-      ? newAlerts.filter(alert => pushAlertIsImportant(alert, prefs))
-      : newAlerts;
-
-    const sentInternationalIds = new Map();
-    const subscription = JSON.parse(row.subscription);
-    for (const alert of filteredAlerts) {
-      const { title, body } = buildAlertNotification(alert.properties);
-      const payload = JSON.stringify({
-        title, body,
-        icon: "https://cdn-icons-png.flaticon.com/512/1779/1779927.png",
-        badge: "https://cdn-icons-png.flaticon.com/512/1779/1779927.png",
-        tag: alert.id, url: "/sky-monitor/",
-      });
-      try {
-        const req = await buildPushRequest(subscription, payload, vapid, VAPID_EMAIL);
-        const res = await fetch(req.url, req.init);
-        const rawBody = res.ok ? "" : await res.text().catch(() => "");
-        if (isDeadSubscription(res.status, rawBody)) {
-          await d1Query("DELETE FROM push_subscriptions WHERE endpoint = ?", [row.endpoint]);
-          subDeleted = true;
-          break;
-        }
-        if (res.ok || res.status === 201) {
-          const expiry = alert.properties?.expires;
-          const expiryTs = expiry
-            ? Math.floor(new Date(expiry).getTime() / 1000)
-            : nowSec + 86400 * 7;
-          sentInternationalIds.set(alert.id, `${alert.id}|${expiryTs}`);
-        }
-      } catch (err) {
-        console.warn(`[SkyMonitor] international alert push error: ${err.message}`);
-      }
-      await new Promise(r => setTimeout(r, 50));
-    }
-
-    if (!subDeleted) {
-      const merged = [
-        ...knownParsed.map(entry => entry.raw),
-        ...sentInternationalIds.values(),
+      let providerAlerts = [
+        ...(canadaResult.status === "fulfilled" ? canadaResult.value : []),
+        ...(meteoResult.status === "fulfilled" ? meteoResult.value : []),
       ];
-      const newKnown = mergeKnownAlertIds(merged);
-      if (JSON.stringify(newKnown) !== JSON.stringify(rawKnown)) {
-        await d1Query(
-          "UPDATE push_subscriptions SET known_alert_ids = ?, updated_at = datetime('now') WHERE endpoint = ?",
-          [JSON.stringify(newKnown), row.endpoint],
-        );
+      if (nwsOutOfBounds && providerAlerts.length === 0) {
+        providerAlerts = await fetchPiratePushAlerts(row.lat, row.lon);
       }
+
+      const newProviderAlerts = providerAlerts.filter(alert => {
+        if (knownKeys.has(alert.id)) return false;
+        // Entries written before Canadian alerts had their own IDs.
+        if (alert.legacyId && knownKeys.has(alert.legacyId)) return false;
+        if (knownKeys.has(String(alert.id).replace(/^(?:ec|ma|pw):/, ""))) return false;
+        return alert.properties?.messageType === "Alert" &&
+          alert.properties?.status === "Actual" &&
+          !String(alert.properties?.event || "").toLowerCase().includes("expir");
+      });
+      const filteredProviderAlerts = prefs.alertType === "important"
+        ? newProviderAlerts.filter(alert => pushAlertIsImportant(alert, prefs))
+        : newProviderAlerts;
+
+      await sendAlerts(filteredProviderAlerts, buildAlertNotification, "/sky-monitor/");
     }
   }
 
   // ── SkyMonitor Custom Alerts ────────────────────────────────
-  // Custom alerts are intentionally checked only once every five Actions
-  // runs. This keeps the custom-alert API within the Cloudflare free request
-  // budget while preserving the same Important Only / All preference used by
-  // regular weather alerts.
-  if (!subDeleted && RUN_CUSTOM_ALERTS && prefs.customAlertsEnabled === true) {
+  // Checked on every run (one shared feed request per run), with the same
+  // Important Only / All preference used by regular weather alerts. One notification per parent alert, permanently:
+  // a later revision of the same alert never notifies again.
+  if (!stopped && prefs.customAlertsEnabled === true) {
     const customResult = await fetchCustomPushAlerts();
     if (customResult.ok) {
-      let rawCustomKnown = [];
-      try {
-        const latest = await d1Query(
-          "SELECT known_alert_ids FROM push_subscriptions WHERE endpoint = ?",
-          [row.endpoint],
-        );
-        rawCustomKnown = JSON.parse(latest?.results?.[0]?.known_alert_ids || "[]");
-      } catch (err) {
-        console.warn(`[SkyMonitor] Could not refresh custom alert IDs: ${err.message}`);
-      }
-
-      const knownParsed = rawCustomKnown.map(raw => {
-        const text = String(raw);
-        return { raw: text, id: customAlertKnownId(text) };
-      });
-      const knownSet = new Set(knownParsed.map(entry => entry.id));
       const coveredAlerts = customResult.alerts.filter(alert =>
         pushPointInGeoJson(row.lon, row.lat, alert.geometry)
       );
-      // The feed should contain one active revision per parent alert, but
-      // dedupe here too so duplicate features cannot produce two pushes in
-      // the same run.
-      const seenCustomIds = new Set(knownSet);
-      const newAlerts = coveredAlerts.filter(alert => {
-        if (seenCustomIds.has(alert.id)) return false;
-        seenCustomIds.add(alert.id);
-        return true;
-      });
+      const newAlerts = coveredAlerts.filter(alert => !knownKeys.has(alert.id));
       const filteredAlerts = prefs.alertType === "important"
         ? newAlerts.filter(customAlertIsImportant)
         : newAlerts;
-      const sentCustomIds = new Set();
-      const subscription = JSON.parse(row.subscription);
-
       console.log(
         `[SkyMonitor] Custom alerts: covered=${coveredAlerts.length}, ` +
         `new=${newAlerts.length}, after filter=${filteredAlerts.length}`,
       );
-
-      for (const alert of filteredAlerts) {
-        const { title, body } = buildCustomAlertNotification(alert.properties);
-        const payload = JSON.stringify({
-          title,
-          body,
-          icon: "https://cdn-icons-png.flaticon.com/512/1779/1779927.png",
-          badge: "https://cdn-icons-png.flaticon.com/512/1779/1779927.png",
-          tag: alert.id,
-          url: "/sky-monitor/#reporting",
-        });
-        try {
-          const req = await buildPushRequest(subscription, payload, vapid, VAPID_EMAIL);
-          const res = await fetch(req.url, req.init);
-          const rawBody = res.ok ? "" : await res.text().catch(() => "");
-          if (isDeadSubscription(res.status, rawBody)) {
-            await d1Query("DELETE FROM push_subscriptions WHERE endpoint = ?", [row.endpoint]);
-            subDeleted = true;
-            break;
-          }
-          if (res.ok || res.status === 201) {
-            // One notification per parent alert, permanently. Do not attach
-            // the current revision or expiration because an update must not
-            // make the same alert eligible again.
-            sentCustomIds.add(alert.id);
-          }
-        } catch (err) {
-          console.warn(`[SkyMonitor] custom alert push error: ${err.message}`);
-        }
-        await new Promise(resolve => setTimeout(resolve, 50));
-      }
-
-      if (!subDeleted && sentCustomIds.size > 0) {
-        const merged = [
-          ...knownParsed.map(entry => isCustomKnownId(entry.raw) ? entry.id : entry.raw),
-          ...sentCustomIds,
-        ];
-        const newKnown = mergeKnownAlertIds(merged);
-        if (JSON.stringify(newKnown) !== JSON.stringify(rawCustomKnown)) {
-          await d1Query(
-            "UPDATE push_subscriptions SET known_alert_ids = ?, updated_at = datetime('now') WHERE endpoint = ?",
-            [JSON.stringify(newKnown), row.endpoint],
-          );
-        }
-      }
+      await sendAlerts(filteredAlerts, buildCustomAlertNotification, "/sky-monitor/#reporting");
     }
   }
 
-  // Skip remaining checks for this subscriber if their subscription was just deleted
-  // (stale key — no point attempting more pushes that will also 403).
-  if (subDeleted) continue;
+  // One write per subscriber, and only when something changed.
+  if (!gone) {
+    const newKnown = serializeKnownAlertEntries(known);
+    if (JSON.stringify(newKnown) !== JSON.stringify(rawKnown)) {
+      await d1Query(
+        "UPDATE push_subscriptions SET known_alert_ids = ?, updated_at = datetime('now') WHERE endpoint = ?",
+        [JSON.stringify(newKnown), row.endpoint],
+      );
+    }
+  }
+
+  // Skip the remaining checks if this subscriber can't be reached right now
+  // (no point attempting more pushes that will fail the same way).
+  if (stopped) return;
 
   // ── SPC/WPC nerd-mode ─────────────────────────────────────
   try { await checkSPCAndWPC(row, vapid); }
   catch (e) { console.warn(`[SkyMonitor] SPC/WPC check error: ${e.message}`); }
+}
+
+try {
+  const { results: rows } = await d1Query("SELECT * FROM push_subscriptions");
+  console.log(`[SkyMonitor] ${rows.length} subscriber(s)`);
+
+  for (const row of rows) {
+    // A failure for one subscriber must not stop the ones after it.
+    try { await processSubscriber(row); }
+    catch (err) { console.warn(`[SkyMonitor] Subscriber #${row.id} check failed: ${err.message}`); }
+  }
+
+  await removeProvenKeyMismatches();
+} finally {
+  await releaseRunLock();
 }
 
 console.log("[SkyMonitor] Done.");
