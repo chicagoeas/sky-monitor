@@ -1,8 +1,8 @@
 // SkyMonitor — GitHub Actions notification runner
 // Reads subscribers from Cloudflare D1 via REST API, sends Web Push notifications
 // for NWS, Environment Canada, MeteoAlarm, and a broad international fallback.
-// Runs every minute via cron-job.org; WPC MPDs are checked on every Actions run
-// and SkyMonitor Custom Alerts are checked once every five Actions runs.
+// Runs every minute via cron-job.org; WPC MPDs and SkyMonitor Custom Alerts
+// are checked on every Actions run.
 //
 // Only one notification run happens at a time: this script and the Cloudflare
 // Worker's every-minute job share a lock in D1 (table notification_run_lock,
@@ -40,13 +40,12 @@ const SKYMONITOR_WORKER_URL = "https://skymonitor-apis.skymonitor-account.worker
 const WPC_MPD_INDEX_URL = "https://www.wpc.ncep.noaa.gov/metwatch/metwatch_mpd.php";
 const WPC_MPD_BASE_URL  = "https://www.wpc.ncep.noaa.gov/metwatch";
 const WPC_USER_AGENT    = "SkyMonitor-GitHubActions/1.1 (+https://skymonitor.app)";
-const RUN_CUSTOM_ALERTS = new Date().getUTCMinutes() % 5 === 0;
 
 // The MPD catalog is shared by all subscribers during this Actions run.
 // This avoids repeating the same WPC index/page requests once per subscriber.
 let wpcMpdCatalogPromise = null;
-// The active custom-alert feed is shared by all subscribers during the
-// five-minute Actions run. Use the workers.dev hostname because GitHub
+// The active custom-alert feed is fetched once per Actions run and shared
+// by all subscribers. Use the workers.dev hostname because GitHub
 // Actions can be challenged on the api.skymonitor.app custom domain.
 let customAlertsPromise = null;
 
@@ -1240,7 +1239,7 @@ async function checkSPCAndWPC(row, vapid) {
 // ── Main ──────────────────────────────────────────────────────
 
 console.log(`[SkyMonitor] Starting — ${new Date().toISOString()}`);
-console.log(`[SkyMonitor] Custom alerts: ${RUN_CUSTOM_ALERTS ? "enabled for this run" : "skipped (runs every 5 minutes)"}`);
+console.log("[SkyMonitor] Custom alerts: checked on every run");
 
 // ── Cross-check: Worker-served key vs GitHub secret ───────────
 // The subscription is registered with whatever key the Worker serves at
@@ -1450,12 +1449,10 @@ async function processSubscriber(row) {
   }
 
   // ── SkyMonitor Custom Alerts ────────────────────────────────
-  // Custom alerts are intentionally checked only once every five Actions
-  // runs. This keeps the custom-alert API within the Cloudflare free request
-  // budget while preserving the same Important Only / All preference used by
-  // regular weather alerts. One notification per parent alert, permanently:
+  // Checked on every run (one shared feed request per run), with the same
+  // Important Only / All preference used by regular weather alerts. One notification per parent alert, permanently:
   // a later revision of the same alert never notifies again.
-  if (!stopped && RUN_CUSTOM_ALERTS && prefs.customAlertsEnabled === true) {
+  if (!stopped && prefs.customAlertsEnabled === true) {
     const customResult = await fetchCustomPushAlerts();
     if (customResult.ok) {
       const coveredAlerts = customResult.alerts.filter(alert =>
