@@ -20539,6 +20539,12 @@
     let webcamLoading = false;
     let webcamRefreshTimer = null;
     const WEBCAM_REFRESH_MS = 15 * 60 * 1000;
+    // Raise this number to make every browser fetch a fresh camera list.
+    const WEBCAM_FEED_VERSION = 2;
+    const WEBCAM_PENDING_RETRY_MS = 12 * 1000;
+    const WEBCAM_PENDING_MAX_RETRIES = 5;
+    let webcamPendingRetries = 0;
+    let webcamPendingRetryTimer = null;
     // Zoom thinning: every camera gets the lowest zoom at which its dot may
     // appear, so dots stay at least WEBCAM_MIN_SPACING_PX apart when zoomed
     // out. From WEBCAM_ALL_ZOOM inward every camera is shown.
@@ -21249,13 +21255,30 @@
             return;
         }
         webcamLoading = true;
-        fetchMapReportsJson(WEATHER_WORKER_URL + '/api/weather/webcams', 20000)
+        if (webcamPendingRetryTimer) { clearTimeout(webcamPendingRetryTimer); webcamPendingRetryTimer = null; }
+        // Always ask the server, never the browser's saved copy: browsers used
+        // to keep the camera list for four hours, which hid newly added
+        // states. The "?v=" part also steps past any copy saved before this fix.
+        fetchMapReportsJson(WEATHER_WORKER_URL + '/api/weather/webcams?v=' + WEBCAM_FEED_VERSION, 20000, { cache: 'no-store' })
             .then(function(payload) {
                 const cams = payload && Array.isArray(payload.cameras) ? payload.cameras : null;
                 if (!cams) return; // keep whatever is already drawn
                 webcamData = cams;
                 webcamLoadedAt = Date.now();
                 renderRoadWebcams();
+                // Some states were still being loaded by the server (first
+                // visit after an update): ask again shortly so they appear
+                // without waiting for the next 15-minute refresh.
+                const stillLoading = Array.isArray(payload.pending) && payload.pending.length > 0;
+                if (stillLoading && webcamPendingRetries < WEBCAM_PENDING_MAX_RETRIES) {
+                    webcamPendingRetries++;
+                    webcamPendingRetryTimer = setTimeout(function() {
+                        webcamPendingRetryTimer = null;
+                        if (webcamVisible && !document.hidden) loadRoadWebcams(true);
+                    }, WEBCAM_PENDING_RETRY_MS);
+                } else if (!stillLoading) {
+                    webcamPendingRetries = 0;
+                }
             })
             .finally(function() { webcamLoading = false; });
     }
@@ -31932,12 +31955,14 @@
     let lsrLastFeatureCount = -1;
     let lsrLastHours = 0;
     let lsrShortResponseStreak = 0;
-    function fetchMapReportsJson(url, timeoutMs) {
+    function fetchMapReportsJson(url, timeoutMs, fetchOptions) {
         const controller = typeof AbortController === 'function' ? new AbortController() : null;
         const timer = setTimeout(function() {
             if (controller) controller.abort();
         }, timeoutMs || 15000);
-        return fetch(url, controller ? { signal: controller.signal } : undefined)
+        const options = Object.assign({}, fetchOptions || {});
+        if (controller) options.signal = controller.signal;
+        return fetch(url, options)
             .then(function(response) { return response.ok ? response.json() : null; })
             .catch(function(error) {
                 console.warn('[SkyMonitor] Report feed failed:', url, error);
