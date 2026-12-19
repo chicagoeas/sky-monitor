@@ -18832,17 +18832,22 @@
         const target = event && event.originalEvent && event.originalEvent.target;
         const overMarkerOrControl = target && target.closest &&
             target.closest('.leaflet-marker-icon, .leaflet-popup, button, a, input');
-        const isOverAlert = !overMarkerOrControl &&
-            reportingAlertEntriesAtLatLng(event && event.latlng).length > 0;
+        // Webcam dots are drawn on a canvas, so the hand cursor and name
+        // tooltip the old markers had are handled here.
+        const isOverWebcam = roadWebcamHoverAt(overMarkerOrControl ? null : (event && event.containerPoint));
+        const isOverAlert = !overMarkerOrControl && (isOverWebcam ||
+            reportingAlertEntriesAtLatLng(event && event.latlng).length > 0);
         if (isOverAlert === reportingAlertHoverCursorActive) return;
         reportingAlertHoverCursorActive = isOverAlert;
         container.style.cursor = isOverAlert ? 'pointer' : '';
     }
 
     function clearReportingAlertHoverCursor(event) {
-        if (!reportingAlertHoverCursorActive || !reportingMap) return;
+        if (!reportingMap) return;
         const relatedTarget = event && event.originalEvent && event.originalEvent.relatedTarget;
         if (relatedTarget && reportingMap.getContainer().contains(relatedTarget)) return;
+        roadWebcamHoverAt(null);
+        if (!reportingAlertHoverCursorActive) return;
         reportingAlertHoverCursorActive = false;
         reportingMap.getContainer().style.cursor = '';
     }
@@ -21082,67 +21087,55 @@
         if (webcamVisible) loadRoadWebcams(false);
     }
 
+    // Each camera's pictures are turned into popup content only when its
+    // popup is opened, instead of for every camera up front.
+    function buildRoadWebcamShotsHtml(cam) {
+        return cam.images.map(function(img) {
+            if (!img) return '';
+            const videoUrl = isRoadWebcamVideoUrl(img.video) ? String(img.video) : '';
+            // A camera normally has a still picture; a video-only camera
+            // (Missouri) has none and gets a plain "play" tile instead.
+            const stillUrl = /^https:\/\//i.test(String(img.url || '')) ? String(img.url) : '';
+            if (!stillUrl && !videoUrl) return '';
+            return '<div class="road-webcam-shot">'
+                + (img.label ? '<span>' + escapeHtml(img.label) + '</span>' : '')
+                + '<button type="button" style="padding:0;border:0;background:none;display:block;width:100%;cursor:zoom-in;"'
+                + ' data-webcam-image-url="' + escapeHtml(stillUrl) + '"'
+                + ' data-webcam-image-label="' + escapeHtml(img.label || cam.name || 'Road webcam') + '"'
+                + (videoUrl ? ' data-webcam-video-url="' + escapeHtml(videoUrl) + '"' : '')
+                + (videoUrl
+                    ? ' aria-label="Play live webcam video" title="Play live video"'
+                    : ' aria-label="Enlarge webcam image" title="View image"')
+                + ' onclick="event.stopPropagation();openWebcamImageModal(this.dataset.webcamImageUrl, this.dataset.webcamImageLabel, this.dataset.webcamVideoUrl)">'
+                + (stillUrl
+                    ? '<img loading="lazy" referrerpolicy="no-referrer" alt="' + escapeHtml(img.label || cam.name || 'Road webcam') + '"'
+                      + ' src="' + escapeHtml(stillUrl) + '"'
+                      + ' onerror="this.style.display=\'none\'; this.parentNode.insertAdjacentHTML(\'afterend\', \'&lt;span&gt;Image unavailable&lt;/span&gt;\');">'
+                    : '<span class="road-webcam-novideo-thumb" aria-hidden="true"></span>')
+                + (videoUrl
+                    ? '<span class="road-webcam-live" aria-hidden="true">LIVE</span>'
+                      + '<span class="road-webcam-play" aria-hidden="true">&#9654;</span>'
+                    : '')
+                + '</button></div>';
+        }).join('');
+    }
+
     function renderRoadWebcams() {
         const L_ref = window.L;
         if (!webcamLayer || !L_ref || !webcamData) return;
-        webcamLayer.clearLayers();
         removeReportingPopupEntries('road-webcams');
-        webcamItems = [];
         webcamRendered = true;
-        const makeIcon = function(emoji) {
-            return L_ref.divIcon({
-                className: 'road-webcam-icon',
-                html: '<div class="road-webcam-dot">' + emoji + '</div>',
-                iconSize: [22, 22],
-                iconAnchor: [11, 11]
-            });
-        };
-        const stillIcon = makeIcon('&#128247;'); // still-image camera
-        const videoIcon = makeIcon('&#127909;'); // camera with live video
+        const items = [];
         webcamData.forEach(function(cam) {
             const la = Number(cam.lat), lo = Number(cam.lon);
             if (!isFinite(la) || !isFinite(lo) || !Array.isArray(cam.images) || !cam.images.length) return;
-            const hasVideo = cam.images.some(function(img) {
-                return !!img && isRoadWebcamVideoUrl(img.video);
-            });
-            // Not added to the map here: updateRoadWebcamVisibility() draws
-            // only the cameras allowed at the current zoom and in view.
-            const marker = L_ref.marker([la, lo], {
-                pane: 'road-webcams',
-                icon: hasVideo ? videoIcon : stillIcon,
-                keyboard: false,
-                title: cam.name || 'Road webcam'
-            });
             let videoCount = 0, imageCount = 0;
-            const shots = cam.images.map(function(img) {
-                if (!img) return '';
-                const videoUrl = isRoadWebcamVideoUrl(img.video) ? String(img.video) : '';
-                // A camera normally has a still picture; a video-only camera
-                // (Missouri) has none and gets a plain "play" tile instead.
-                const stillUrl = /^https:\/\//i.test(String(img.url || '')) ? String(img.url) : '';
-                if (!stillUrl && !videoUrl) return '';
-                if (videoUrl) videoCount++; else imageCount++;
-                return '<div class="road-webcam-shot">'
-                    + (img.label ? '<span>' + escapeHtml(img.label) + '</span>' : '')
-                    + '<button type="button" style="padding:0;border:0;background:none;display:block;width:100%;cursor:zoom-in;"'
-                    + ' data-webcam-image-url="' + escapeHtml(stillUrl) + '"'
-                    + ' data-webcam-image-label="' + escapeHtml(img.label || cam.name || 'Road webcam') + '"'
-                    + (videoUrl ? ' data-webcam-video-url="' + escapeHtml(videoUrl) + '"' : '')
-                    + (videoUrl
-                        ? ' aria-label="Play live webcam video" title="Play live video"'
-                        : ' aria-label="Enlarge webcam image" title="View image"')
-                    + ' onclick="event.stopPropagation();openWebcamImageModal(this.dataset.webcamImageUrl, this.dataset.webcamImageLabel, this.dataset.webcamVideoUrl)">'
-                    + (stillUrl
-                        ? '<img loading="lazy" referrerpolicy="no-referrer" alt="' + escapeHtml(img.label || cam.name || 'Road webcam') + '"'
-                          + ' src="' + escapeHtml(stillUrl) + '"'
-                          + ' onerror="this.style.display=\'none\'; this.parentNode.insertAdjacentHTML(\'afterend\', \'&lt;span&gt;Image unavailable&lt;/span&gt;\');">'
-                        : '<span class="road-webcam-novideo-thumb" aria-hidden="true"></span>')
-                    + (videoUrl
-                        ? '<span class="road-webcam-live" aria-hidden="true">LIVE</span>'
-                          + '<span class="road-webcam-play" aria-hidden="true">&#9654;</span>'
-                        : '')
-                    + '</button></div>';
-            }).join('');
+            cam.images.forEach(function(img) {
+                if (!img) return;
+                if (isRoadWebcamVideoUrl(img.video)) videoCount++;
+                else if (/^https:\/\//i.test(String(img.url || ''))) imageCount++;
+            });
+            const hasVideo = videoCount > 0;
             const countParts = [];
             if (videoCount) countParts.push(videoCount + ' video' + (videoCount === 1 ? '' : 's'));
             if (imageCount || !videoCount) countParts.push(imageCount + ' image' + (imageCount === 1 ? '' : 's'));
@@ -21153,15 +21146,38 @@
                 color: '#4fc3f7',
                 popupKey: ['webcam', cam.state || '', cam.id || '', la, lo].join('|'),
                 title: (hasVideo ? '&#127909; ' : '&#128247; ') + escapeHtml(cam.name || 'Road webcam'),
-                meta: escapeHtml((cam.source || 'DOT') + ' \u00B7 ' + countParts.join(', ')),
-                detail: shots || '<span style="opacity:0.7;">No images available</span>'
+                meta: escapeHtml((cam.source || 'DOT') + ' \u00B7 ' + countParts.join(', '))
             };
-            registerReportingPopup(marker, popupEntry);
-            webcamItems.push({
-                marker: marker, entry: popupEntry, lat: la, lon: lo,
-                hasVideo: hasVideo, minZoom: WEBCAM_ALL_ZOOM, shown: false
+            let detailHtml;
+            Object.defineProperty(popupEntry, 'detail', {
+                enumerable: true,
+                configurable: true,
+                get: function() {
+                    if (detailHtml === undefined) {
+                        detailHtml = buildRoadWebcamShotsHtml(cam)
+                            || '<span style="opacity:0.7;">No images available</span>';
+                    }
+                    return detailHtml;
+                },
+                set: function(value) { detailHtml = value; }
+            });
+            // The dots are painted on one shared canvas (see
+            // createRoadWebcamCanvasLayer), so a camera has no map marker of
+            // its own. The popup code only needs to know where it is.
+            const latLng = L_ref.latLng(la, lo);
+            prepareReportingPopupLiveTiming(popupEntry);
+            popupEntry.layer = { getLatLng: function() { return latLng; } };
+            reportingPopupEntries.push(popupEntry);
+            items.push({
+                entry: popupEntry, latLng: latLng, lat: la, lon: lo,
+                name: cam.name || 'Road webcam',
+                hasVideo: hasVideo, minZoom: WEBCAM_ALL_ZOOM,
+                bx: 0, by: 0, px: 0, py: 0
             });
         });
+        // Still-image cameras first, so live-video dots are painted on top.
+        webcamItems = items.filter(function(item) { return !item.hasVideo; })
+            .concat(items.filter(function(item) { return item.hasVideo; }));
         assignRoadWebcamMinZooms();
         updateRoadWebcamVisibility();
     }
@@ -21184,28 +21200,34 @@
         });
         ordered.forEach(function(item) {
             item.minZoom = WEBCAM_ALL_ZOOM;
-            item._base = crs.latLngToPoint(L_ref.latLng(item.lat, item.lon), 0);
+            // Position on the world map at zoom 0; every other zoom is this
+            // multiplied by a power of two.
+            const base = crs.latLngToPoint(item.latLng, 0);
+            item.bx = base.x;
+            item.by = base.y;
         });
+        // Grid cells are looked up by one number, not a text key.
+        const GRID_STRIDE = 1048576;
         for (let z = startZoom; z < WEBCAM_ALL_ZOOM; z++) {
             const scale = Math.pow(2, z);
             const spacing = z <= WEBCAM_WIDE_ZOOM ? WEBCAM_WIDE_SPACING_PX : WEBCAM_MIN_SPACING_PX;
             const spacingSq = spacing * spacing;
             const grid = new Map();
             const cellOf = function(item) {
-                item._x = item._base.x * scale;
-                item._y = item._base.y * scale;
+                item._x = item.bx * scale;
+                item._y = item.by * scale;
                 item._cx = Math.floor(item._x / spacing);
                 item._cy = Math.floor(item._y / spacing);
             };
             const put = function(item) {
-                const key = item._cx + ',' + item._cy;
+                const key = item._cx * GRID_STRIDE + item._cy;
                 const bucket = grid.get(key);
                 if (bucket) bucket.push(item); else grid.set(key, [item]);
             };
             const crowded = function(item) {
                 for (let dx = -1; dx <= 1; dx++) {
                     for (let dy = -1; dy <= 1; dy++) {
-                        const bucket = grid.get((item._cx + dx) + ',' + (item._cy + dy));
+                        const bucket = grid.get((item._cx + dx) * GRID_STRIDE + item._cy + dy);
                         if (!bucket) continue;
                         for (let i = 0; i < bucket.length; i++) {
                             const ox = bucket[i]._x - item._x, oy = bucket[i]._y - item._y;
@@ -21226,25 +21248,278 @@
         }
     }
 
-    // Draw only the cameras allowed at the current zoom that are in or near
-    // the visible area. Runs after every pan and zoom.
-    function updateRoadWebcamVisibility() {
-        if (!webcamLayer || !reportingMap || !webcamItems.length) return;
-        let zoom = Number(reportingMap.getZoom());
-        if (!isFinite(zoom)) return;
-        zoom = Math.floor(zoom + 1e-6);
-        let bounds = null;
-        try { bounds = reportingMap.getBounds().pad(WEBCAM_VIEW_PADDING); } catch (e) {}
-        if (!bounds || !bounds.isValid()) return;
-        const showAll = zoom >= WEBCAM_ALL_ZOOM;
-        webcamItems.forEach(function(item) {
-            const show = (showAll || item.minZoom <= zoom) && bounds.contains([item.lat, item.lon]);
-            item.entry.webcamHidden = !show;
-            if (show === item.shown) return;
-            item.shown = show;
-            if (show) webcamLayer.addLayer(item.marker);
-            else webcamLayer.removeLayer(item.marker);
+    // All webcam dots are painted on one canvas instead of being separate
+    // page elements. Thousands of separate dots made the browser reposition
+    // each one on every zoom step and rebuild them after every pan; one
+    // canvas moves and scales as a single picture and is repainted in about
+    // a millisecond.
+    const WEBCAM_DOT_SIZE = 22;      // dot diameter in px, as before
+    const WEBCAM_HIT_RADIUS = 13;    // tap / click reach around a dot's centre
+    const WEBCAM_PANE_Z_INDEX = 630;
+    let webcamCanvasLayer = null;
+
+    function createRoadWebcamCanvasLayer(L_ref) {
+        const SPRITE_PAD = 5; // room around the dot for its shadow
+        const SPRITE_SIZE = WEBCAM_DOT_SIZE + SPRITE_PAD * 2;
+        const makeSprite = function(emoji, ratio) {
+            const sprite = document.createElement('canvas');
+            sprite.width = sprite.height = Math.round(SPRITE_SIZE * ratio);
+            const g = sprite.getContext('2d');
+            g.scale(ratio, ratio);
+            const c = SPRITE_SIZE / 2;
+            g.save();
+            g.shadowColor = 'rgba(0,0,0,0.5)';
+            g.shadowBlur = 3 * ratio;
+            g.shadowOffsetY = 1 * ratio;
+            g.beginPath();
+            g.arc(c, c, WEBCAM_DOT_SIZE / 2, 0, Math.PI * 2);
+            g.fillStyle = '#4fc3f7';
+            g.fill();
+            g.restore();
+            g.beginPath();
+            g.arc(c, c, WEBCAM_DOT_SIZE / 2 - 0.75, 0, Math.PI * 2);
+            g.lineWidth = 1.5;
+            g.strokeStyle = '#0b1e2d';
+            g.stroke();
+            g.font = '12px "Apple Color Emoji","Segoe UI Emoji","Noto Color Emoji","Segoe UI Symbol",sans-serif';
+            g.textAlign = 'center';
+            g.textBaseline = 'middle';
+            g.fillStyle = '#0b1e2d';
+            g.fillText(emoji, c, c + 0.5);
+            return sprite;
+        };
+
+        const CanvasLayer = L_ref.Layer.extend({
+            initialize: function() {
+                this._drawn = [];
+                this._hovered = null;
+                this._min = null;
+                this._onClickCapture = this._onClickCapture.bind(this);
+            },
+
+            onAdd: function(map) {
+                const canvas = this._canvas = document.createElement('canvas');
+                canvas.className = 'road-webcam-canvas' + (this._zoomAnimated ? ' leaflet-zoom-animated' : '');
+                canvas.style.position = 'absolute';
+                canvas.style.left = '0';
+                canvas.style.top = '0';
+                // The canvas covers the whole map, so it must let taps through
+                // to whatever lies under its empty areas. Taps on a dot are
+                // picked up by _onClickCapture instead.
+                canvas.style.pointerEvents = 'none';
+                (map.getPane('road-webcams') || map.getPane('overlayPane')).appendChild(canvas);
+                map.getContainer().addEventListener('click', this._onClickCapture, true);
+                this._reset();
+            },
+
+            onRemove: function(map) {
+                map.getContainer().removeEventListener('click', this._onClickCapture, true);
+                this._setHovered(null);
+                if (this._canvas && this._canvas.parentNode) {
+                    this._canvas.parentNode.removeChild(this._canvas);
+                }
+                this._canvas = null;
+                this._drawn = [];
+                this._min = null;
+            },
+
+            getEvents: function() {
+                const events = {
+                    viewreset: this._reset,
+                    moveend: this._reset,
+                    resize: this._reset,
+                    zoom: this._onZoom,
+                    move: this._onMove
+                };
+                if (this._zoomAnimated) events.zoomanim = this._onAnimZoom;
+                return events;
+            },
+
+            // While the map is zooming, stretch the existing picture; it is
+            // repainted sharply as soon as the zoom settles.
+            _onAnimZoom: function(e) { this._updateTransform(e.center, e.zoom); },
+            _onZoom: function() {
+                if (this._map) this._updateTransform(this._map.getCenter(), this._map.getZoom());
+            },
+            _updateTransform: function(center, zoom) {
+                const map = this._map;
+                if (!map || !this._canvas || !this._min) return;
+                const scale = map.getZoomScale(zoom, this._zoom);
+                const viewHalf = map.getSize().multiplyBy(0.5 + WEBCAM_VIEW_PADDING);
+                const currentCenterPoint = map.project(this._center, zoom);
+                const offset = viewHalf.multiplyBy(-scale).add(currentCenterPoint)
+                    .subtract(map._getNewPixelOrigin(center, zoom));
+                if (L_ref.Browser.any3d) L_ref.DomUtil.setTransform(this._canvas, offset, scale);
+                else L_ref.DomUtil.setPosition(this._canvas, offset);
+            },
+
+            // During a long drag, repaint as soon as the visible area reaches
+            // the edge of what has been painted, rather than waiting for the
+            // drag to end.
+            _onMove: function() {
+                const map = this._map;
+                if (!map || !this._min || map._animatingZoom || map.getZoom() !== this._zoom) return;
+                const size = map.getSize();
+                const topLeft = map.containerPointToLayerPoint([0, 0]);
+                if (topLeft.x < this._min.x || topLeft.y < this._min.y ||
+                    topLeft.x + size.x > this._min.x + this._width ||
+                    topLeft.y + size.y > this._min.y + this._height) {
+                    this._reset();
+                }
+            },
+
+            redraw: function() { if (this._map) this._reset(); },
+
+            _reset: function() {
+                const map = this._map, canvas = this._canvas;
+                if (!map || !canvas) return;
+                const size = map.getSize();
+                if (!size.x || !size.y) return;
+                const p = WEBCAM_VIEW_PADDING;
+                const min = map.containerPointToLayerPoint(size.multiplyBy(-p)).round();
+                const width = Math.round(size.x * (1 + p * 2));
+                const height = Math.round(size.y * (1 + p * 2));
+                // Sharp on high-density screens, capped so the canvas stays small.
+                const ratio = Math.max(1, Math.min(2, window.devicePixelRatio || 1));
+                this._min = min;
+                this._width = width;
+                this._height = height;
+                this._center = map.getCenter();
+                this._zoom = map.getZoom();
+                if (canvas.width !== Math.round(width * ratio) || canvas.height !== Math.round(height * ratio)) {
+                    canvas.width = Math.round(width * ratio);
+                    canvas.height = Math.round(height * ratio);
+                    canvas.style.width = width + 'px';
+                    canvas.style.height = height + 'px';
+                }
+                if (this._ratio !== ratio || !this._stillSprite) {
+                    this._ratio = ratio;
+                    this._stillSprite = makeSprite('\uD83D\uDCF7', ratio); // still-image camera
+                    this._videoSprite = makeSprite('\uD83C\uDFA5', ratio); // camera with live video
+                }
+                L_ref.DomUtil.setPosition(canvas, min);
+                this._draw();
+            },
+
+            _draw: function() {
+                const map = this._map, canvas = this._canvas;
+                const ctx = canvas.getContext('2d');
+                const ratio = this._ratio;
+                ctx.setTransform(1, 0, 0, 1, 0, 0);
+                ctx.clearRect(0, 0, canvas.width, canvas.height);
+                const drawn = this._drawn = [];
+                const items = webcamItems;
+                const zoom = this._zoom;
+                // Thinning works in whole zoom levels, as before.
+                const thinZoom = Math.floor(zoom + 1e-6);
+                const showAll = thinZoom >= WEBCAM_ALL_ZOOM;
+                const scale = Math.pow(2, zoom);
+                const origin = map.getPixelOrigin();
+                const offX = origin.x + this._min.x, offY = origin.y + this._min.y;
+                const half = SPRITE_SIZE / 2;
+                const maxX = this._width + half, maxY = this._height + half;
+                const drawSize = SPRITE_SIZE * ratio;
+                const still = this._stillSprite, video = this._videoSprite;
+                for (let i = 0; i < items.length; i++) {
+                    const item = items[i];
+                    if (!showAll && item.minZoom > thinZoom) { item.entry.webcamHidden = true; continue; }
+                    const x = item.bx * scale - offX;
+                    const y = item.by * scale - offY;
+                    if (x < -half || y < -half || x > maxX || y > maxY) { item.entry.webcamHidden = true; continue; }
+                    item.entry.webcamHidden = false;
+                    item.px = x;
+                    item.py = y;
+                    drawn.push(item);
+                    ctx.drawImage(item.hasVideo ? video : still,
+                        Math.round((x - half) * ratio), Math.round((y - half) * ratio), drawSize, drawSize);
+                }
+                if (this._hovered && this._hovered.entry.webcamHidden) this._setHovered(null);
+            },
+
+            // The camera whose dot is under a point of the map's box, or null.
+            itemAt: function(containerPoint) {
+                const map = this._map;
+                if (!map || !this._min || !containerPoint || map._animatingZoom ||
+                    map.getZoom() !== this._zoom) return null;
+                const lp = map.containerPointToLayerPoint(containerPoint);
+                const x = lp.x - this._min.x, y = lp.y - this._min.y;
+                const reachSq = WEBCAM_HIT_RADIUS * WEBCAM_HIT_RADIUS;
+                let best = null, bestSq = reachSq;
+                // Later dots are painted on top, so on a tie the later one wins.
+                for (let i = this._drawn.length - 1; i >= 0; i--) {
+                    const item = this._drawn[i];
+                    const dx = item.px - x, dy = item.py - y;
+                    const dSq = dx * dx + dy * dy;
+                    if (dSq < bestSq) { best = item; bestSq = dSq; }
+                }
+                return best;
+            },
+
+            // Show the camera's name as a tooltip while the pointer is on it.
+            _setHovered: function(item) {
+                if (item === this._hovered) return;
+                this._hovered = item;
+                const container = this._map && this._map.getContainer();
+                if (!container) return;
+                if (item) {
+                    container.setAttribute('title', item.name);
+                    container.dataset.roadWebcamTitle = '1';
+                } else if (container.dataset.roadWebcamTitle) {
+                    container.removeAttribute('title');
+                    delete container.dataset.roadWebcamTitle;
+                }
+            },
+
+            hover: function(containerPoint) {
+                const item = containerPoint ? this.itemAt(containerPoint) : null;
+                this._setHovered(item);
+                return !!item;
+            },
+
+            // Runs before Leaflet sees the click, so a webcam dot keeps
+            // priority over storm report dots and alert outlines beneath it,
+            // exactly as the old markers did.
+            _onClickCapture: function(ev) {
+                const map = this._map;
+                if (!map || ev.button) return;
+                if ((map.dragging && map.dragging.moved && map.dragging.moved()) ||
+                    (map.boxZoom && map.boxZoom.moved && map.boxZoom.moved())) return;
+                const target = ev.target;
+                const container = map.getContainer();
+                const mapPane = map.getPane('mapPane');
+                if (!target || !target.closest) return;
+                if (target !== container && !(mapPane && mapPane.contains(target))) return;
+                if (target.closest('.leaflet-popup, .leaflet-control, button, a, input, select, label')) return;
+                // Anything stacked above the webcam dots (SkyMonitor report
+                // markers, popups, tooltips) keeps its own click.
+                const pane = target.closest('.leaflet-pane');
+                if (pane && pane !== mapPane) {
+                    const z = parseInt(window.getComputedStyle(pane).zIndex, 10);
+                    if (isFinite(z) && z > WEBCAM_PANE_Z_INDEX) return;
+                }
+                const item = this.itemAt(map.mouseEventToContainerPoint(ev));
+                if (!item) return;
+                ev.stopPropagation();
+                reportingPopupHandledEvents.add(ev);
+                openReportingPopup(item.entry, item.latLng);
+            }
         });
+        return new CanvasLayer();
+    }
+
+    // True when the pointer is over a webcam dot (used for the hand cursor).
+    function roadWebcamHoverAt(containerPoint) {
+        if (!webcamCanvasLayer || !webcamVisible || !reportingMap ||
+            !reportingMap.hasLayer(webcamCanvasLayer)) return false;
+        return webcamCanvasLayer.hover(containerPoint);
+    }
+
+    // Repaint the dots allowed at the current zoom that are in or near the
+    // visible area. The canvas layer also does this itself after every pan
+    // and zoom.
+    function updateRoadWebcamVisibility() {
+        if (!webcamCanvasLayer || !reportingMap) return;
+        if (reportingMap.hasLayer(webcamCanvasLayer)) webcamCanvasLayer.redraw();
     }
 
     function loadRoadWebcams(force) {
@@ -29677,7 +29952,6 @@
             // invalidate an in-progress initial render and leave partial data.
         });
         reportingMap.on('zoomend', refreshSingleSiteRadarMarkersForZoom);
-        reportingMap.on('moveend zoomend', updateRoadWebcamVisibility);
 
         // Daytime basemap — preserve the existing CARTO Voyager appearance.
         reportingMapDayBaseLayer = L_ref.tileLayer('https://{s}.basemaps.cartocdn.com/rastertiles/voyager_nolabels/{z}/{x}/{y}{r}.png?key=cb1_2ehr_1_46de56c8f59b2315b9ea2d11', {
@@ -29708,6 +29982,9 @@
         spcWpcOutlookLayer = L_ref.layerGroup();
         lsrLayer = L_ref.layerGroup().addTo(reportingMap);
         webcamLayer = L_ref.layerGroup();
+        // One canvas holds every webcam dot; it comes and goes with the layer.
+        webcamCanvasLayer = createRoadWebcamCanvasLayer(L_ref);
+        webcamLayer.addLayer(webcamCanvasLayer);
 
         // Restore saved toggle state — sync iOS toggle checkboxes
         const _allOfficialAlertsCb = document.getElementById('show-all-alerts-cb');
