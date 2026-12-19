@@ -1101,6 +1101,10 @@
 
         .forecast-scroll { display: flex; overflow-x: auto; gap: 15px; padding-bottom: 10px; scrollbar-width: thin; }
         .forecast-card { background: rgba(255,255,255,0.05); padding: 15px; border-radius: 15px; min-width: 110px; flex-shrink: 0; border: 1px solid rgba(255,255,255,0.07); text-align: center; }
+        /* Blank card outlines shown only while the first daily forecast for a location is on its way. */
+        .forecast-ph { background: rgba(255,255,255,0.05); border-radius: 15px; min-width: 142px; height: 168px; flex-shrink: 0; border: 1px solid rgba(255,255,255,0.07); animation: forecastPhPulse 1.4s ease-in-out infinite; }
+        @keyframes forecastPhPulse { 0%, 100% { opacity: 0.35; } 50% { opacity: 0.75; } }
+        @media (prefers-reduced-motion: reduce) { .forecast-ph { animation: none; opacity: 0.5; } }
 
         details { background: rgba(0,0,0,0.15); border-radius: 15px; padding: 15px; margin-bottom: 15px; border: 1px solid rgba(255,255,255,0.05); }
         summary { font-weight: bold; cursor: pointer; outline: none; padding-bottom: 5px; font-size: 0.9em; letter-spacing: 0.5px; }
@@ -16114,6 +16118,9 @@
     // Now the forecast is retried right away, then again in the background,
     // and the message offers a Try again button.
     const TWC_RECOVERY_DELAYS_MS = [1500, 3000, 5000, 8000, 12000, 20000];
+    // Retries made while the page load is still in progress (see fetchTWCForecast).
+    const TWC_INLINE_RETRY_DELAYS_MS = [0, 1000, 2000, 3000];
+    const TWC_INLINE_RETRY_BUDGET_MS = 30000;
     let _twcRecoveryTimer = null;
     let _twcRecoveryAttempt = 0;
     let _twcRecoveryTarget = null;
@@ -16171,7 +16178,47 @@
         container.setAttribute('role', 'status');
         container.setAttribute('aria-live', 'polite');
         container.setAttribute('aria-busy', 'true');
-        container.textContent = 'Loading daily forecast…';
+        // No text message: quiet card outlines hold the space until the
+        // forecast is drawn.
+        if (container.querySelector('.forecast-ph')) return;
+        var placeholders = document.createDocumentFragment();
+        for (var i = 0; i < 5; i++) {
+            var ph = document.createElement('div');
+            ph.className = 'forecast-ph';
+            ph.setAttribute('aria-hidden', 'true');
+            placeholders.appendChild(ph);
+        }
+        container.replaceChildren(placeholders);
+    }
+
+    // True when the forecast's first day is still the location's current
+    // date, so a saved forecast never shows yesterday as "Today".
+    function _twcForecastStartsToday(data) {
+        var first = data && Array.isArray(data.validTimeLocal) ? data.validTimeLocal[0] : null;
+        var m = typeof first === 'string'
+            ? /^(\d{4}-\d{2}-\d{2})T.*([+-])(\d{2}):?(\d{2})$/.exec(first) : null;
+        if (!m) return false;
+        var offsetMin = (m[2] === '-' ? -1 : 1) * (Number(m[3]) * 60 + Number(m[4]));
+        return m[1] === new Date(Date.now() + offsetMin * 60000).toISOString().slice(0, 10);
+    }
+
+    // Draw the forecast this device last saved for the same location right
+    // away, so the strip is filled while the current one is requested. The
+    // current forecast replaces it as soon as it arrives.
+    const TWC_SAVED_FORECAST_MAX_AGE_MS = 3 * 60 * 60 * 1000;
+    function _paintSavedTWCForecast(target) {
+        try {
+            Promise.resolve(SkyDB.get(SkyDB.S.weather, 'twc_forecast')).then(function(saved) {
+                if (!saved || !saved.data || saved.key !== target.lat + ',' + target.lon) return;
+                var age = Date.now() - Number(saved.ts);
+                if (!(age >= 0 && age < TWC_SAVED_FORECAST_MAX_AGE_MS)) return;
+                if (!_twcTargetIsCurrent(target)) return;
+                var container = document.getElementById('twc-daily-forecast');
+                if (!container || container.querySelector('.forecast-card')) return;
+                if (!_twcForecastLooksUsable(saved.data) || !_twcForecastStartsToday(saved.data)) return;
+                renderTWCForecast(saved.data);
+            }).catch(function() {});
+        } catch (e) {}
     }
 
     function _applyTWCForecast(d) {
@@ -16229,7 +16276,7 @@
         // failed load (including IndexedDB rejections in private browsing).
         try {
             Promise.resolve(SkyDB.set(SkyDB.S.weather, 'twc_forecast', {
-                ts: Date.now(), data: _slimTwc
+                ts: Date.now(), key: lat + ',' + lon, data: _slimTwc
             })).catch(function() {});
         } catch(e) {}
     }
@@ -16315,9 +16362,7 @@
         if (rendered) { _twcWatchdogFails = 0; return; }
         if (_twcWatchdogKey !== key) { _twcWatchdogKey = key; _twcWatchdogFails = 0; _twcWatchdogNext = Date.now() + 6000; }
         if (Date.now() < _twcWatchdogNext) return;
-        if (!container.children.length && !container.textContent.trim()) {
-            container.textContent = 'Loading daily forecast\u2026';
-        }
+        if (!container.querySelector('.forecast-card')) _showTWCForecastUnavailable(true);
         _twcWatchdogBusy = true;
         var cached = window._fastProviderData && window._fastProviderData.twc;
         var p = (_twcForecastLooksUsable(cached) && window._fastProviderKey === key)
@@ -16343,14 +16388,26 @@
         var target = { generation: weatherLoadGeneration, lat: lat, lon: lon };
         _cancelTWCRecovery();
         _showTWCForecastUnavailable(true);
+        _paintSavedTWCForecast(target);
         try {
             const enrichment = await getWeatherEnrichment();
             let d = (enrichment && enrichment.twc) ||
                 (window._fastProviderKey === target.lat + ',' + target.lon &&
                     window._fastProviderData && window._fastProviderData.twc);
-            if (!_twcForecastLooksUsable(d)) {
+            // Keep asking for TWC alone while this load is still in progress.
+            // The load (and its UPDATING indicator) does not finish with the
+            // daily forecast missing unless TWC stays unreachable this long.
+            var _twcInlineStartedAt = Date.now();
+            for (var _twcInlineTry = 0;
+                !_twcForecastLooksUsable(d) && _twcInlineTry < TWC_INLINE_RETRY_DELAYS_MS.length;
+                _twcInlineTry++) {
                 if (!_twcTargetIsCurrent(target)) return;
-                // One immediate retry of TWC alone before showing an error.
+                if (_isOffline || Date.now() - _twcInlineStartedAt > TWC_INLINE_RETRY_BUDGET_MS) break;
+                var _twcInlineDelay = TWC_INLINE_RETRY_DELAYS_MS[_twcInlineTry];
+                if (_twcInlineDelay > 0) {
+                    await new Promise(function(resolve) { setTimeout(resolve, _twcInlineDelay); });
+                    if (!_twcTargetIsCurrent(target)) return;
+                }
                 d = await _fetchTWCForecastRetry();
             }
             if (!_twcTargetIsCurrent(target)) return;
