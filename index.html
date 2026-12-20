@@ -18777,7 +18777,7 @@
                 reportingMap.hasLayer(spcWpcOutlookLayer);
         }
         if (source === 'road-webcams') {
-            return !!webcamLayer && webcamVisible && reportingMap.hasLayer(webcamLayer);
+            return !!webcamLayer && roadWebcamsShouldShow() && reportingMap.hasLayer(webcamLayer);
         }
         if (source === 'skymonitor-reports') return !!userReportLayer && reportingMap.hasLayer(userReportLayer);
         return true;
@@ -20677,6 +20677,7 @@
     function syncReportingMapLayers() {
         if (!reportingMap) return;
         syncReportingMapDayNightState();
+        const webcamsWereOnMap = !!webcamLayer && reportingMap.hasLayer(webcamLayer);
         [
             { layer: alertPolygonLayer, visible: alertsVisible },
             {
@@ -20685,7 +20686,7 @@
                     !historicalRadarState.active
             },
             { layer: lsrLayer, visible: lsrVisible },
-            { layer: webcamLayer, visible: webcamVisible },
+            { layer: webcamLayer, visible: roadWebcamsShouldShow() },
             { layer: customSkyAlertLayer, visible: customSkyAlertsVisible },
             {
                 layer: spcWpcMdsLayer,
@@ -20703,6 +20704,14 @@
                 reportingMap.removeLayer(item.layer);
             }
         });
+        // Road webcams are live-only: they come off the map in historical
+        // radar mode and return (still honouring the toggle) on leaving it.
+        const webcamsAreOnMap = !!webcamLayer && reportingMap.hasLayer(webcamLayer);
+        if (webcamsWereOnMap && !webcamsAreOnMap) {
+            closeRoadWebcamPopup();
+        } else if (!webcamsWereOnMap && webcamsAreOnMap) {
+            loadRoadWebcams(false);
+        }
     }
 
     function toggleMapSettings() {
@@ -21081,6 +21090,23 @@
     }
 
     // ---- Road webcams overlay ----
+    // Webcams show what the road looks like right now, so they are never
+    // drawn in historical radar mode, even when the toggle is on. The toggle
+    // and its saved setting are left alone, so they return in live mode.
+    function roadWebcamsShouldShow() {
+        return webcamVisible && !historicalRadarState.active && !historicalRadarPending;
+    }
+
+    // Close a webcam popup left open when the webcam layer is taken away.
+    function closeRoadWebcamPopup() {
+        if (!reportingMap) return;
+        try {
+            const popup = reportingMap._popup;
+            const el = popup && popup.getElement && popup.getElement();
+            if (el && el.querySelector('.road-webcam-shot')) reportingMap.closePopup(popup);
+        } catch (error) {}
+    }
+
     function toggleRoadWebcams() {
         const cb = document.getElementById('webcam-toggle-cb');
         if (!webcamLayer || !reportingMap) { if (cb) cb.checked = webcamVisible; return; }
@@ -21088,7 +21114,7 @@
         if (cb) cb.checked = webcamVisible;
         localStorage.setItem('report_webcams_on', webcamVisible ? '1' : '0');
         syncReportingMapLayers();
-        if (webcamVisible) loadRoadWebcams(false);
+        if (roadWebcamsShouldShow()) loadRoadWebcams(false);
     }
 
     // Each camera's pictures are turned into popup content only when its
@@ -21513,7 +21539,7 @@
 
     // True when the pointer is over a webcam dot (used for the hand cursor).
     function roadWebcamHoverAt(containerPoint) {
-        if (!webcamCanvasLayer || !webcamVisible || !reportingMap ||
+        if (!webcamCanvasLayer || !roadWebcamsShouldShow() || !reportingMap ||
             !reportingMap.hasLayer(webcamCanvasLayer)) return false;
         return webcamCanvasLayer.hover(containerPoint);
     }
@@ -21527,7 +21553,7 @@
     }
 
     function loadRoadWebcams(force) {
-        if (!webcamLayer || !webcamVisible || webcamLoading) return;
+        if (!webcamLayer || !roadWebcamsShouldShow() || webcamLoading) return;
         if (!force && webcamData && Date.now() - webcamLoadedAt < WEBCAM_REFRESH_MS) {
             if (!webcamRendered) renderRoadWebcams();
             else updateRoadWebcamVisibility();
@@ -21553,7 +21579,7 @@
                     webcamPendingRetries++;
                     webcamPendingRetryTimer = setTimeout(function() {
                         webcamPendingRetryTimer = null;
-                        if (webcamVisible && !document.hidden) loadRoadWebcams(true);
+                        if (roadWebcamsShouldShow() && !document.hidden) loadRoadWebcams(true);
                     }, WEBCAM_PENDING_RETRY_MS);
                 } else if (!stillLoading) {
                     webcamPendingRetries = 0;
@@ -28522,6 +28548,7 @@
         historicalRadarPending = false;
         syncSingleSiteRadarVisibility();
         syncReportingRadarActionVisibility();
+        syncReportingMapLayers(); // takes road webcams off the map
         const title = document.getElementById('reporting-map-title');
         if (title) {
             title.textContent = 'HISTORICAL RADAR';
@@ -28732,6 +28759,7 @@
          syncSingleSiteRadarVisibility();
          syncReportingRadarActionVisibility();
         historicalRadarPending = false;
+        syncReportingMapLayers(); // takes road webcams off the map
         // An archived custom-alert deep link is still initially opened at
         // /radar?alert=... because that is the public link format. Once the
         // archive probe proves that the alert is expired, move the browser to
@@ -28805,6 +28833,7 @@
         }
         syncSingleSiteRadarVisibility();
         syncReportingRadarActionVisibility();
+        syncReportingMapLayers(); // brings road webcams back if enabled
         _renderHistoricalRadarControls();
         const title = document.getElementById('reporting-map-title');
         if (title) {
@@ -30018,13 +30047,13 @@
         }
         const _webcamCb = document.getElementById('webcam-toggle-cb');
         if (_webcamCb) _webcamCb.checked = webcamVisible;
-        if (webcamVisible) {
+        if (roadWebcamsShouldShow()) {
             webcamLayer.addTo(reportingMap);
             loadRoadWebcams(false);
         }
         if (webcamRefreshTimer) clearInterval(webcamRefreshTimer);
         webcamRefreshTimer = setInterval(function() {
-            if (webcamVisible && !document.hidden) loadRoadWebcams(true);
+            if (roadWebcamsShouldShow() && !document.hidden) loadRoadWebcams(true);
         }, WEBCAM_REFRESH_MS);
         const _spcWpcMdsCb = document.getElementById('spc-wpc-md-toggle-cb');
         if (_spcWpcMdsCb) _spcWpcMdsCb.checked = spcWpcMdsVisible;
