@@ -11439,30 +11439,16 @@
         // this page has no successful data for the requested location.
         window._pirateLoadFailed = false;
         window._pwsQcTemperatureReference = null;
-        const pwsCountryPromise = (async function() {
-            var country = String(
-                window.locationCountryCode || window._gpsCountryCode || ''
-            ).trim().toUpperCase();
-            if (!country && window._locationClassificationPromise) {
-                await Promise.race([
-                    window._locationClassificationPromise.catch(function() {}),
-                    new Promise(function(resolve) { setTimeout(resolve, 1200); })
-                ]);
-                country = String(
-                    window.locationCountryCode || window._gpsCountryCode || ''
-                ).trim().toUpperCase();
-            }
-            return country;
-        })();
-        // Start the PWS request independently of PirateWeather. US/Canadian
-        // lookups can now finish during either the PW request or Open-Meteo
-        // fallback, so the same QC chain can select the nearest station.
-        const wuPromise = pwsCountryPromise.then(function(country) {
-            if (country && country !== 'US' && country !== 'CA') return [];
-            return fetchWUMulti(requestLat, requestLon, requestSignal);
-        });
-        const wuStationsPromise = pwsCountryPromise.then(function(country) {
-            if (country && country !== 'US' && country !== 'CA') return [];
+        // Ask for nearby PWS data for every location, in every country, and
+        // start the request right away. This used to be skipped when the
+        // location's country was known and was not the US or Canada. On the
+        // first load of a searched location the country was still unknown
+        // (or was taken from the device's own GPS country), so the PWS was
+        // requested and shown; on the next refresh the country was known,
+        // the request was skipped, and the airport replaced the PWS. The
+        // source must not depend on when the country lookup finishes.
+        const wuPromise = fetchWUMulti(requestLat, requestLon, requestSignal);
+        const wuStationsPromise = (function() {
             // If the PWS lookup is slow, fall back to the station set from
             // the last visit instead of silently switching to the airport.
             const lastGoodPws = getPersistedPwsStations(
@@ -11470,7 +11456,7 @@
             const stickyObsSource = getStickyObsSource();
             // Give the lookup a little longer when this location was last
             // served by a PWS and there is nothing stored to fall back on.
-            const waitMs = (country ? 4000 : 2500) +
+            const waitMs = 4000 +
                 (!lastGoodPws && stickyObsSource && stickyObsSource.source === 'pws' ? 2500 : 0);
             return Promise.race([
                 wuPromise,
@@ -11480,7 +11466,7 @@
                     }, waitMs);
                 })
             ]);
-        });
+        })();
         wuPromise.then(function(lateStations) {
             if (Array.isArray(lateStations) && lateStations.length) {
                 applyPwsStations(lateStations, loadGeneration);
