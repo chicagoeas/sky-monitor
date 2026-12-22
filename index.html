@@ -21581,9 +21581,11 @@
             const stateName = String(state.name || '').trim();
             const county = raw.k >= 0 ? String(counties[raw.k] || '').trim() : '';
             let name = String(raw.n || '').trim();
-            // A segment sent without a road name (Wisconsin) comes with the
-            // size of road to treat it as, and is named by where it is.
-            const tier = (!name && raw.r >= 0 && raw.r <= 3)
+            // The Worker sends the size of road to treat a segment as when
+            // it knows it (every 511ia road, and Wisconsin's unnamed ones);
+            // otherwise it is read from the road name. A segment without a
+            // road name is named by where it is.
+            const tier = (typeof raw.r === 'number' && raw.r >= 0 && raw.r <= 3)
                 ? Math.floor(raw.r) : roadConditionsTier(name);
             if (!name) {
                 const place = [county, stateName].filter(Boolean).join(', ');
@@ -21597,6 +21599,7 @@
                 county: county,
                 state: stateName,
                 source: String(state.source || '').trim() || defaultSource,
+                sourceUrl: /^https:\/\//i.test(String(state.sourceUrl || '')) ? String(state.sourceUrl) : '',
                 updated: raw.t >= 0 ? String(times[raw.t] || '') : '',
                 name: name,
                 lines: lines,
@@ -21703,6 +21706,27 @@
     }
 
     function formatRoadConditionsTime(iso, withDate) {
+        // Some states only say which day a road was last updated
+        // ("2026-12-21"). That is shown as the day alone, exactly as given:
+        // read as a time it would be midnight UTC, which shows as the
+        // evening before in US time zones.
+        const dayOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(iso || '').trim());
+        if (dayOnly) {
+            let day = new Date(Number(dayOnly[1]), Number(dayOnly[2]) - 1, Number(dayOnly[3]));
+            if (!isFinite(day.getTime())) return '';
+            // The day is counted in UTC, so late in the evening it can be
+            // tomorrow's date here; an update cannot be later than today.
+            const today = new Date();
+            today.setHours(0, 0, 0, 0);
+            if (day.getTime() > today.getTime()) day = today;
+            try {
+                const dayOptions = { month: 'short', day: 'numeric' };
+                if (day.getFullYear() !== today.getFullYear()) dayOptions.year = 'numeric';
+                return day.toLocaleDateString([], dayOptions);
+            } catch (error) {
+                return day.toDateString();
+            }
+        }
         const ms = Date.parse(String(iso || ''));
         if (!isFinite(ms)) return '';
         try {
@@ -21892,7 +21916,7 @@
             escapeHtml(segment.name || 'Road name not given') + '</div>' +
             '<div class="road-conditions-popup-rows">' + rows.join('') + '</div>' +
             '<div class="road-conditions-popup-credit">Source: ' +
-            '<a href="' + escapeHtml(source.sourceUrl || 'https://travelmidwest.com/') +
+            '<a href="' + escapeHtml(segment.sourceUrl || source.sourceUrl || 'https://travelmidwest.com/') +
             '" target="_blank" rel="noopener noreferrer">' +
             escapeHtml(segment.source || source.source || 'Illinois Department of Transportation (Travel Midwest)') +
             '</a></div>' +
