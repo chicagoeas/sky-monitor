@@ -4297,7 +4297,7 @@
                     </div>
                 </div>
                 <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
-                    <span style="font-size:0.82em; color:#ccc;">&#128739;&#65039; Road Conditions <span style="color:#8aa0b5; font-size:0.9em;">(Illinois)</span></span>
+                    <span style="font-size:0.82em; color:#ccc;">&#128739;&#65039; Road Conditions <span style="color:#8aa0b5; font-size:0.9em;">(Illinois, Wisconsin)</span></span>
                     <label class="ios-toggle" aria-label="Show road conditions"><input type="checkbox" id="road-conditions-toggle-cb" onchange="toggleRoadConditions()"><span class="ios-toggle-track"></span></label>
                 </div>
                  <div id="spc-wpc-md-row" style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
@@ -21485,7 +21485,7 @@
         if (roadWebcamsShouldShow()) loadRoadWebcams(false);
     }
 
-    // ---- Road conditions overlay (Illinois, Travel Midwest / IDOT) ----
+    // ---- Road conditions overlay (Illinois and Wisconsin, Travel Midwest) ----
     // Coloured road lines from the Worker's /api/weather/road-conditions.
     // Like webcams they describe the roads right now, so they (and the colour
     // key) are never drawn in historical radar mode, even when the switch is
@@ -21547,6 +21547,10 @@
         if (!payload || !Array.isArray(payload.segments) || !Array.isArray(payload.conditions)) return null;
         const counties = Array.isArray(payload.counties) ? payload.counties : [];
         const times = Array.isArray(payload.times) ? payload.times : [];
+        const states = Array.isArray(payload.states) ? payload.states : [];
+        const sourceUrl = /^https:\/\//i.test(String(payload.sourceUrl || '')) ? String(payload.sourceUrl) : '';
+        const defaultSource = String(payload.source || '').trim() ||
+            'Illinois Department of Transportation (Travel Midwest)';
         const segments = [];
         let hasUnknown = false;
         payload.segments.forEach(function(raw) {
@@ -21571,25 +21575,37 @@
             });
             if (!lines.length) return;
             if (rating === 'Unknown') hasUnknown = true;
+            const state = states[raw.s] || {};
+            const stateName = String(state.name || '').trim();
+            const county = raw.k >= 0 ? String(counties[raw.k] || '').trim() : '';
+            let name = String(raw.n || '').trim();
+            // A segment sent without a road name (Wisconsin) comes with the
+            // size of road to treat it as, and is named by where it is.
+            const tier = (!name && raw.r >= 0 && raw.r <= 3)
+                ? Math.floor(raw.r) : roadConditionsTier(name);
+            if (!name) {
+                const place = [county, stateName].filter(Boolean).join(', ');
+                if (place) name = 'Highway in ' + place;
+            }
             segments.push({
-                tier: roadConditionsTier(raw.n),
+                tier: tier,
                 rating: rating,
                 rank: ROAD_CONDITIONS_DRAW_ORDER.indexOf(rating),
                 conditionName: String(condition.name || '').trim(),
-                county: raw.k >= 0 ? String(counties[raw.k] || '').trim() : '',
+                county: county,
+                state: stateName,
+                source: String(state.source || '').trim() || defaultSource,
                 updated: raw.t >= 0 ? String(times[raw.t] || '') : '',
-                name: String(raw.n || '').trim(),
+                name: name,
                 lines: lines,
                 south: south, north: north, west: west, east: east
             });
         });
-        const sourceUrl = /^https:\/\//i.test(String(payload.sourceUrl || '')) ? String(payload.sourceUrl) : '';
         return {
             segments: segments,
             hasUnknown: hasUnknown,
             fetchedAt: String(payload.fetchedAt || ''),
-            source: String(payload.source || '').trim() ||
-                'Illinois Department of Transportation (Travel Midwest)',
+            source: defaultSource,
             sourceUrl: sourceUrl || 'https://travelmidwest.com/'
         };
     }
@@ -21876,7 +21892,7 @@
             '<div class="road-conditions-popup-credit">Source: ' +
             '<a href="' + escapeHtml(source.sourceUrl || 'https://travelmidwest.com/') +
             '" target="_blank" rel="noopener noreferrer">' +
-            escapeHtml(source.source || 'Illinois Department of Transportation (Travel Midwest)') +
+            escapeHtml(segment.source || source.source || 'Illinois Department of Transportation (Travel Midwest)') +
             '</a></div>' +
             '</div></div></div>';
     }
