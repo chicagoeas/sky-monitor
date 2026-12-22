@@ -20861,6 +20861,16 @@
     const ROAD_CONDITIONS_REFRESH_MS = 5 * 60 * 1000;
     const ROAD_CONDITIONS_PANE_Z_INDEX = 380; // above radar and outlooks, below place names
     const ROAD_CONDITIONS_TAP_REACH_PX = 9;
+    // To keep the map quick, only roads in (or just around) the visible area
+    // are drawn, and the smaller a road is the further in it first appears:
+    // interstates always, US routes from zoom 7, state routes from zoom 8,
+    // everything else (local roads, ramps) from ROAD_CONDITIONS_ALL_ZOOM.
+    const ROAD_CONDITIONS_TIER_MIN_ZOOM = [0, 7, 8, 10];
+    const ROAD_CONDITIONS_ALL_ZOOM = 10;
+    const ROAD_CONDITIONS_VIEW_PADDING = 0.3; // draw a little beyond the visible area
+    let roadConditionsDrawn = [];        // the segments on the map right now
+    let roadConditionsDrawnBounds = null; // the area they were picked for
+    let roadConditionsDrawnTier = -1;
     // Best to worst; later ones are drawn on top. "Unknown" goes underneath.
     const ROAD_CONDITIONS_DRAW_ORDER = ['Unknown', 'Great', 'Good', 'Fair', 'Poor', 'Dangerous'];
     const ROAD_CONDITIONS_COLORS = {
@@ -21512,6 +21522,26 @@
         return points;
     }
 
+    // How big a road is, from the start of its name: 0 interstate ("I-55"),
+    // 1 US route ("US-45"), 2 state route ("IL-53"), 3 anything else
+    // (county and local roads, ramps).
+    function roadConditionsTier(name) {
+        const text = String(name || '').trim();
+        if (/^I-\d/i.test(text)) return 0;
+        if (/^US-\d/i.test(text)) return 1;
+        if (/^(?!CR-)[A-Z]{2}-\d/i.test(text)) return 2;
+        return 3;
+    }
+
+    // The smallest kind of road drawn at a zoom (see ROAD_CONDITIONS_TIER_MIN_ZOOM).
+    function roadConditionsMaxTier(zoom) {
+        let tier = 0;
+        for (let i = 0; i < ROAD_CONDITIONS_TIER_MIN_ZOOM.length; i++) {
+            if (zoom >= ROAD_CONDITIONS_TIER_MIN_ZOOM[i]) tier = i;
+        }
+        return tier;
+    }
+
     // Unpacks the Worker's answer into segments ready to draw and to tap.
     function unpackRoadConditions(payload) {
         if (!payload || !Array.isArray(payload.segments) || !Array.isArray(payload.conditions)) return null;
@@ -21542,6 +21572,7 @@
             if (!lines.length) return;
             if (rating === 'Unknown') hasUnknown = true;
             segments.push({
+                tier: roadConditionsTier(raw.n),
                 rating: rating,
                 rank: ROAD_CONDITIONS_DRAW_ORDER.indexOf(rating),
                 conditionName: String(condition.name || '').trim(),
@@ -21568,43 +21599,87 @@
         return zoom >= 12 ? 5 : (zoom >= 9 ? 4 : 3);
     }
 
-    function restyleRoadConditions() {
-        if (!roadConditionsLayer || !roadConditionsRendered) return;
-        const weight = roadConditionsLineWeight();
-        roadConditionsLayer.eachLayer(function(layer) {
-            if (!layer.setStyle) return;
-            layer.setStyle({ weight: layer.options.roadConditionsCasing ? weight + 2.5 : weight });
-        });
+    // After a pan or zoom: redraw only if a different kind of road is now
+    // due, or the view has moved outside the area already drawn.
+    function updateRoadConditionsView() {
+        if (!roadConditionsOnMap() || !roadConditionsData) return;
+        if (roadConditionsRendered && roadConditionsDrawnBounds) {
+            const sameTier = roadConditionsMaxTier(reportingMap.getZoom()) === roadConditionsDrawnTier;
+            let inside = false;
+            try { inside = roadConditionsDrawnBounds.contains(reportingMap.getBounds()); } catch (error) {}
+            if (sameTier && inside) {
+                const weight = roadConditionsLineWeight();
+                roadConditionsLayer.eachLayer(function(layer) {
+                    if (!layer.setStyle) return;
+                    const wanted = layer.options.roadConditionsCasing ? weight + 2.5 : weight;
+                    if (layer.options.weight !== wanted) layer.setStyle({ weight: wanted });
+                });
+                return;
+            }
+        }
+        renderRoadConditions();
     }
 
-    // One dark outline under everything, then one set of lines per rating,
+    // Draws the roads due at this zoom that are in or near the visible area:
+    // one dark outline under everything, then one set of lines per rating,
     // best first, so the worst roads end up on top.
     function renderRoadConditions() {
         const L_ref = window.L;
         if (!roadConditionsLayer || !L_ref) return;
         roadConditionsLayer.clearLayers();
         roadConditionsRendered = false;
-        if (!roadConditionsData || !roadConditionsData.segments.length) { syncRoadConditionsLegend(); return; }
+        roadConditionsDrawn = [];
+        roadConditionsDrawnBounds = null;
+        roadConditionsDrawnTier = -1;
+        if (!roadConditionsData || !roadConditionsData.segments.length || !reportingMap) {
+            syncRoadConditionsLegend();
+            return;
+        }
+        const zoom = reportingMap.getZoom();
+        const maxTier = roadConditionsMaxTier(zoom);
+        let area;
+        try { area = reportingMap.getBounds().pad(ROAD_CONDITIONS_VIEW_PADDING); } catch (error) { return; }
+        const south = area.getSouth(), north = area.getNorth();
+        const west = area.getWest(), east = area.getEast();
         const weight = roadConditionsLineWeight();
-        const base = { interactive: false, lineCap: 'round', lineJoin: 'round', smoothFactor: 1 };
+        // Zoomed out, fine bends cannot be seen, so fewer points are drawn.
+        const base = {
+            interactive: false, lineCap: 'round', lineJoin: 'round',
+            smoothFactor: zoom >= ROAD_CONDITIONS_ALL_ZOOM ? 1 : 2.5
+        };
         if (roadConditionsRenderer) base.renderer = roadConditionsRenderer;
         else base.pane = 'road-conditions';
         const byRating = {};
         const all = [];
-        roadConditionsData.segments.forEach(function(segment) {
+        const drawn = [];
+        const segments = roadConditionsData.segments;
+        for (let s = 0; s < segments.length; s++) {
+            const segment = segments[s];
+            if (segment.tier > maxTier) continue;
+            if (segment.north < south || segment.south > north ||
+                segment.east < west || segment.west > east) continue;
+            drawn.push(segment);
             const bucket = byRating[segment.rating] || (byRating[segment.rating] = []);
-            segment.lines.forEach(function(line) { bucket.push(line); all.push(line); });
-        });
-        roadConditionsLayer.addLayer(L_ref.polyline(all, Object.assign({}, base, {
-            color: '#06101c', opacity: 0.6, weight: weight + 2.5, roadConditionsCasing: true
-        })));
-        ROAD_CONDITIONS_DRAW_ORDER.forEach(function(rating) {
-            const lines = byRating[rating];
-            if (!lines || !lines.length) return;
-            roadConditionsLayer.addLayer(L_ref.polyline(lines, Object.assign({}, base, {
-                color: ROAD_CONDITIONS_COLORS[rating], opacity: 0.95, weight: weight
+            for (let l = 0; l < segment.lines.length; l++) {
+                bucket.push(segment.lines[l]);
+                all.push(segment.lines[l]);
+            }
+        }
+        if (all.length) {
+            roadConditionsLayer.addLayer(L_ref.polyline(all, Object.assign({}, base, {
+                color: '#06101c', opacity: 0.6, weight: weight + 2.5, roadConditionsCasing: true
             })));
-        });
+            ROAD_CONDITIONS_DRAW_ORDER.forEach(function(rating) {
+                const lines = byRating[rating];
+                if (!lines || !lines.length) return;
+                roadConditionsLayer.addLayer(L_ref.polyline(lines, Object.assign({}, base, {
+                    color: ROAD_CONDITIONS_COLORS[rating], opacity: 0.95, weight: weight
+                })));
+            });
+        }
+        roadConditionsDrawn = drawn;
+        roadConditionsDrawnBounds = area;
+        roadConditionsDrawnTier = maxTier;
         roadConditionsRendered = true;
         syncRoadConditionsLegend();
     }
@@ -21633,10 +21708,8 @@
         const status = document.getElementById('road-conditions-legend-status');
         if (!status) return;
         if (roadConditionsData) {
-            const when = formatRoadConditionsTime(roadConditionsData.fetchedAt, false);
             status.textContent = roadConditionsData.segments.length
-                ? ('Illinois' + (when ? ' \u00B7 checked ' + when : ''))
-                : 'No Illinois road reports right now';
+                ? '' : 'No road reports right now';
         } else if (roadConditionsLoading) {
             status.textContent = 'Loading\u2026';
         } else if (roadConditionsFailed) {
@@ -21644,13 +21717,73 @@
         } else {
             status.textContent = '';
         }
+        positionRoadConditionsLegend();
     }
+
+    // Keeps the colour key clear of the Live Radar box and the outlook bar:
+    // where one of them reaches across the key (narrow screens), the key
+    // moves up to sit just above it.
+    function positionRoadConditionsLegend() {
+        const legend = document.getElementById('road-conditions-legend');
+        if (!legend || legend.hidden) return;
+        const mapEl = document.getElementById('reporting-map');
+        if (!mapEl) return;
+        legend.style.bottom = '';
+        try {
+            const mapRect = mapEl.getBoundingClientRect();
+            const legendRect = legend.getBoundingClientRect();
+            let top = Infinity;
+            ['historical-radar-controls', 'outlook-bar'].forEach(function(id) {
+                const box = document.getElementById(id);
+                if (!box) return;
+                const rect = box.getBoundingClientRect();
+                if (!rect.width || !rect.height) return; // not showing
+                if (rect.left > legendRect.right + 8 || rect.right < legendRect.left - 8) return;
+                if (rect.bottom < mapRect.top || rect.top > mapRect.bottom) return;
+                if (rect.top < top) top = rect.top;
+            });
+            if (top !== Infinity && legendRect.bottom > top - 8) {
+                legend.style.bottom = Math.max(0, Math.round(mapRect.bottom - top + 8)) + 'px';
+            }
+        } catch (error) {}
+    }
+
+    (function watchRoadConditionsLegendPosition() {
+        let queued = false;
+        const queue = function() {
+            if (queued) return;
+            queued = true;
+            const run = function() { queued = false; positionRoadConditionsLegend(); };
+            if (typeof requestAnimationFrame === 'function') requestAnimationFrame(run);
+            else setTimeout(run, 50);
+        };
+        window.addEventListener('resize', queue);
+        const start = function() {
+            const boxes = ['historical-radar-controls', 'outlook-bar'].map(function(id) {
+                return document.getElementById(id);
+            }).filter(Boolean);
+            if (typeof ResizeObserver === 'function') {
+                const sizeWatcher = new ResizeObserver(queue);
+                boxes.forEach(function(box) { sizeWatcher.observe(box); });
+                const mapEl = document.getElementById('reporting-map');
+                if (mapEl) sizeWatcher.observe(mapEl);
+            }
+            if (typeof MutationObserver === 'function') {
+                const classWatcher = new MutationObserver(queue);
+                boxes.concat([document.documentElement]).forEach(function(el) {
+                    classWatcher.observe(el, { attributes: true, attributeFilter: ['class', 'style'] });
+                });
+            }
+        };
+        if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start);
+        else start();
+    })();
 
     function loadRoadConditions(force) {
         if (!roadConditionsLayer || !roadConditionsShouldShow() || roadConditionsLoading) return;
         if (!force && roadConditionsData && Date.now() - roadConditionsLoadedAt < ROAD_CONDITIONS_REFRESH_MS) {
             if (!roadConditionsRendered) renderRoadConditions();
-            else syncRoadConditionsLegend();
+            else { updateRoadConditionsView(); syncRoadConditionsLegend(); }
             return;
         }
         roadConditionsLoading = true;
@@ -21687,7 +21820,7 @@
         const lonReach = Math.abs(corner.lng - latlng.lng);
         const lat = latlng.lat, lon = latlng.lng;
         const reachSq = ROAD_CONDITIONS_TAP_REACH_PX * ROAD_CONDITIONS_TAP_REACH_PX;
-        const segments = roadConditionsData.segments;
+        const segments = roadConditionsDrawn;
         let best = null, bestSq = Infinity;
         for (let s = 0; s < segments.length; s++) {
             const segment = segments[s];
@@ -21725,9 +21858,8 @@
         const color = ROAD_CONDITIONS_COLORS[segment.rating] || ROAD_CONDITIONS_COLORS.Unknown;
         const rows = [];
         if (segment.conditionName) {
-            rows.push('<p><b>Travel Midwest says:</b> ' + escapeHtml(segment.conditionName) + '</p>');
+            rows.push('<p><b>Detailed Condition:</b> ' + escapeHtml(segment.conditionName) + '</p>');
         }
-        if (segment.county) rows.push('<p><b>County:</b> ' + escapeHtml(segment.county) + '</p>');
         const updated = formatRoadConditionsTime(segment.updated, true);
         rows.push('<p><b>Last updated:</b> ' + escapeHtml(updated || 'Not given') + '</p>');
         const source = roadConditionsData || {};
@@ -30823,7 +30955,7 @@
             loadRoadConditions(false);
         }
         syncRoadConditionsLegend();
-        reportingMap.on('zoomend', restyleRoadConditions);
+        reportingMap.on('moveend zoomend', updateRoadConditionsView);
         if (roadConditionsRefreshTimer) clearInterval(roadConditionsRefreshTimer);
         roadConditionsRefreshTimer = setInterval(function() {
             if (roadConditionsShouldShow() && !document.hidden) loadRoadConditions(true);
