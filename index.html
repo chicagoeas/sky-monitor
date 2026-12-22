@@ -22939,10 +22939,29 @@
         const isCpc = center === 'cpc';
         const productName = SPC_WPC_OUTLOOK_LABELS[center + ':' + type] || 'Outlook';
         const discussionText = cleanSpcWpcOutlookDiscussion(data && data.discussionText, day, center);
+        // A CIG intensity area can arrive twice: inside the base product's own
+        // answer and again in the separate CIG answer. Each area is kept once,
+        // so a spot never lists the same CIG twice.
+        const isCigFeature = function(f) {
+            return /^CIG/i.test(String(f && f.properties && f.properties.LABEL || '').trim());
+        };
+        const cigKey = function(f) {
+            const p = f && f.properties || {};
+            return String(p.LABEL || p.LABEL2 || '').trim().toUpperCase() + '|' +
+                JSON.stringify(f && f.geometry || null);
+        };
+        const seenCig = new Set();
         const allFeatures = (data && data.features || []).filter(spcWpcOutlookFeatureCurrent)
-            .map(function(f) { return { f: f, cig: false }; })
+            .map(function(f) { return { f: f, cig: isCigFeature(f) }; })
             .concat((cigData && cigData.features || []).filter(spcWpcOutlookFeatureCurrent)
-                .map(function(f) { return { f: f, cig: true }; }));
+                .map(function(f) { return { f: f, cig: true }; }))
+            .filter(function(item) {
+                if (!item.cig) return true;
+                const key = cigKey(item.f);
+                if (seenCig.has(key)) return false;
+                seenCig.add(key);
+                return true;
+            });
         let drawn = 0;
         allFeatures.forEach(function(item, index) {
             const feature = item.f;
