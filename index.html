@@ -21456,11 +21456,14 @@
              if (!/^[a-z0-9]{3,5}$/.test(siteKey) || !/^[a-z0-9_]+$/.test(productId)) return;
              // Single-site imagery comes straight from the map service
              // behind radar.weather.gov: one WMS endpoint per radar, one
-             // layer per product, always serving the newest scan.
+             // layer per product, with an explicit advertised scan time.
+             _activateSingleSiteRadarFrames(selectedProduct, reportingRadarSite);
              _replaceReportingRadarLayer(
                  {
                      wmsUrl: NWS_RADAR_WMS_BASE_URL + siteKey + '/ows',
-                     layers: siteKey + '_' + productId
+                     layers: siteKey + '_' + productId,
+                     time: liveRadarState.source === 'single' && liveRadarState.timestampMs
+                         ? new Date(liveRadarState.timestampMs).toISOString() : ''
                  },
                  'single',
                  reportingRadarSite
@@ -27758,6 +27761,7 @@
 
     function _prefetchLiveRadarNeighbors(index) {
         if (!reportingMap || !liveRadarState.active ||
+            liveRadarState.source === 'single' ||
             !liveRadarState.frames.length || typeof Image === 'undefined') return;
 
         const zoom = Math.max(0, Math.round(reportingMap.getZoom()));
@@ -27886,8 +27890,8 @@
         const frames = liveRadarState.frames || [];
         const frameCount = frames.length;
         const hasLiveRadar = document.documentElement.classList.contains('radar-route') &&
-            liveRadarState.active && frameCount > 0 &&
-            reportingRadarLayerMode !== 'single';
+            ((liveRadarState.active && frameCount > 0) || reportingRadarLayerMode === 'single');
+        slider.disabled = !frameCount || !liveRadarInitialLoadComplete;
         controls.classList.toggle('is-visible', hasLiveRadar);
         if (kicker) kicker.textContent = 'LIVE RADAR';
         slider.max = String(Math.max(0, frameCount - 1));
@@ -27898,7 +27902,8 @@
             ? _liveRadarFormatTime(frames[liveRadarState.index], true)
             : '--';
         time.disabled = true;
-        time.title = 'Current live radar scan';
+        time.title = reportingRadarLayerMode === 'single'
+            ? 'NWS scan time (past scans only)' : 'Live radar scan time';
         start.textContent = frameCount ? _liveRadarFormatTime(frames[0], false) : '--';
         end.textContent = frameCount ? _liveRadarFormatTime(frames[frameCount - 1], false) : '--';
         if (marker) {
@@ -27923,6 +27928,7 @@
     }
 
     function _activateLiveRadarFrames(payload) {
+        if (reportingRadarLayerMode === 'single') return;
         const past = _liveRadarFrameTimes(payload && payload.radar && payload.radar.past);
         const nowcast = _liveRadarFrameTimes(payload && payload.radar && payload.radar.nowcast);
         const frames = past.concat(nowcast.filter(function(timestampMs, index) {
@@ -27931,7 +27937,7 @@
         }));
         if (!frames.length) throw new Error('LibreWXR returned no radar frames');
 
-        const previousTimestamp = liveRadarState.timestampMs;
+        const previousTimestamp = liveRadarState.source === 'single' ? 0 : liveRadarState.timestampMs;
         const wasAtCurrentScan = liveRadarState.active &&
             liveRadarState.index === liveRadarState.currentIndex;
         const currentIndex = past.length ? past.length - 1 : 0;
@@ -27940,6 +27946,7 @@
             : currentIndex;
         liveRadarState = {
             active: true,
+            source: 'live',
             frames: frames,
             pastCount: past.length,
             currentIndex: currentIndex,
@@ -27953,6 +27960,7 @@
     }
 
     function _loadLiveRadarFrames() {
+        if (reportingRadarLayerMode === 'single') return Promise.resolve();
         if (liveRadarMetadataRetryTimer) {
             clearTimeout(liveRadarMetadataRetryTimer);
             liveRadarMetadataRetryTimer = null;
@@ -27967,12 +27975,12 @@
             return response.json();
         }).then(function(payload) {
             if (requestId !== liveRadarRequestId ||
-                historicalRadarState.active) return;
+                historicalRadarState.active || reportingRadarLayerMode === 'single') return;
             liveRadarMetadataRetryAttempt = 0;
             _activateLiveRadarFrames(payload);
         }).catch(function(error) {
             if (requestId !== liveRadarRequestId ||
-                historicalRadarState.active) return;
+                historicalRadarState.active || reportingRadarLayerMode === 'single') return;
             liveRadarInitialLoadComplete = false;
             const retryDelayMs = Math.min(
                 30000,
@@ -27996,8 +28004,7 @@
     }
 
     function _setLiveRadarFrame(index) {
-        if (!liveRadarState.active || !liveRadarState.frames.length ||
-            reportingRadarLayerMode === 'single') return;
+        if (!liveRadarState.active || !liveRadarState.frames.length) return;
         const safeIndex = Math.max(0, Math.min(
             Number(index) || 0,
             liveRadarState.frames.length - 1
@@ -28005,6 +28012,12 @@
         liveRadarState.index = safeIndex;
         liveRadarState.timestampMs = liveRadarState.frames[safeIndex];
         _renderLiveRadarControls();
+        if (liveRadarState.source === 'single') {
+            if (reportingRadarLayerMode !== 'single' || !reportingRadarLayer ||
+                typeof reportingRadarLayer.setParams !== 'function') return;
+            reportingRadarLayer.setParams({ time: new Date(liveRadarState.timestampMs).toISOString() });
+            return;
+        }
         _scheduleLiveRadarPrefetch(safeIndex);
         _replaceReportingRadarLayer(
             _liveRadarFrameUrl(liveRadarState.timestampMs),
@@ -28042,7 +28055,7 @@
 
     function toggleLiveRadarPlayback() {
         if (!liveRadarState.active || liveRadarState.frames.length < 2 ||
-            !liveRadarInitialLoadComplete || reportingRadarLayerMode === 'single') return;
+            !liveRadarInitialLoadComplete) return;
         if (liveRadarPlaying) {
             stopLiveRadarPlayback();
             return;
@@ -28118,14 +28131,15 @@
              });
          }
 
-         // The NWS layer always serves the newest scan, so re-request the
-         // tiles on the map's refresh timer to pick it up.
+         // Refresh the advertised scan list, preserving a selected past scan
+         // and following the newest scan only when the user was already there.
          function _refreshSingleSiteRadarLayer() {
              if (!reportingMap || historicalRadarState.active || !radarVisible ||
                  reportingRadarLayerMode !== 'single' || !reportingRadarLayer ||
                  typeof reportingRadarLayer.setParams !== 'function' ||
                  !reportingMap.hasLayer(reportingRadarLayer)) return;
-             reportingRadarLayer.setParams({ _t: Math.floor(Date.now() / 60000) });
+             if (liveRadarPlaying) return;
+             loadSingleSiteRadarProducts(reportingRadarSite);
          }
 
     function _reportingRadarLocation() {
@@ -28193,6 +28207,48 @@
          return usable[0];
     }
 
+         function _nwsRadarFrameTimes(dimension) {
+             if (!dimension) return [];
+             const now = Date.now();
+             const frames = [];
+             String(dimension.textContent || '').split(',').forEach(function(value) {
+                 const parts = value.trim().split('/');
+                 const start = Date.parse(parts[0]);
+                 if (!isFinite(start)) return;
+                 if (parts.length === 1) { frames.push(start); return; }
+                 const end = Math.min(Date.parse(parts[1]), now);
+                 const duration = /^PT(?:(\d+(?:\.\d+)?)H)?(?:(\d+(?:\.\d+)?)M)?(?:(\d+(?:\.\d+)?)S)?$/i.exec(parts[2] || '');
+                 const step = duration ? (Number(duration[1] || 0) * 3600 +
+                     Number(duration[2] || 0) * 60 + Number(duration[3] || 0)) * 1000 : 0;
+                 if (!step || !isFinite(end)) return;
+                 for (let time = start, count = 0; time <= end && count < 2000; time += step, count++) frames.push(time);
+             });
+             if (!frames.length) frames.push(Date.parse(dimension.getAttribute('default')));
+             return Array.from(new Set(frames.filter(function(time) {
+                 return isFinite(time) && time > 0 && time <= now;
+             }))).sort(function(a, b) { return a - b; });
+         }
+
+         function _activateSingleSiteRadarFrames(product, site) {
+             const key = String(site && site.id || '') + ':' + String(product && product.id || '');
+             const sameSource = liveRadarState.source === 'single' && liveRadarState.sourceKey === key;
+             const previousTimestamp = sameSource ? liveRadarState.timestampMs : 0;
+             const followLatest = !sameSource || liveRadarState.index === liveRadarState.currentIndex;
+             stopLiveRadarPlayback();
+             liveRadarRequestId++; // Ignore in-flight LibreWXR metadata after a site switch.
+             if (liveRadarMetadataRetryTimer) clearTimeout(liveRadarMetadataRetryTimer);
+             liveRadarMetadataRetryTimer = null;
+             if (liveRadarSliderTimer) clearTimeout(liveRadarSliderTimer);
+             liveRadarSliderTimer = null;
+             const frames = product && Array.isArray(product.frames) ? product.frames : [];
+             const currentIndex = Math.max(0, frames.length - 1);
+             const index = followLatest ? currentIndex : _liveRadarNearestFrameIndex(frames, previousTimestamp, currentIndex);
+             liveRadarState = { active: true, source: 'single', sourceKey: key,
+                 frames: frames, pastCount: frames.length, currentIndex: currentIndex,
+                 index: index, timestampMs: frames[index] || 0 };
+             liveRadarInitialLoadComplete = frames.length > 0;
+         }
+
          function loadSingleSiteRadarProducts(site) {
              if (!site || !radarSingleSiteEnabled) return;
              const requestId = ++singleSiteRadarProductRequestId;
@@ -28200,28 +28256,40 @@
              const siteKey = siteId.toLowerCase();
              // Each radar's map service lists the product layers it is
              // currently publishing, named "<site>_<product>".
-             const url = NWS_RADAR_WMS_BASE_URL + encodeURIComponent(siteKey) +
+             const directUrl = NWS_RADAR_WMS_BASE_URL + encodeURIComponent(siteKey) +
                  '/ows?service=WMS&version=1.3.0&request=GetCapabilities';
+             const url = WEATHER_WORKER_URL + '/api/weather/radar/capabilities?site=' + encodeURIComponent(siteKey);
              setSingleSiteRadarStatus('Loading ' + siteId + ' products\u2026');
-             fetch(url, {
-                 cache: 'no-store'
-             }).then(function(response) {
-                 if (!response.ok) throw new Error('NWS radar products request failed');
-                 return response.text();
-             }).then(function(capabilities) {
+             const getCapabilities = function(target) {
+                 return fetch(target, { cache: 'no-store' }).then(function(response) {
+                     if (!response.ok) throw new Error('NWS radar products request failed');
+                     return response.text();
+                 });
+             };
+             // Keep direct NWS access as a fallback during Worker deployment.
+             getCapabilities(url).catch(function() { return getCapabilities(directUrl); })
+             .then(function(capabilities) {
                  const found = {};
-                 const layerName = new RegExp(
-                     '<Name>\\s*' + siteKey + '_([a-z0-9_]+)\\s*</Name>', 'gi');
-                 let match;
-                 while ((match = layerName.exec(String(capabilities || '')))) {
-                     found[match[1].toLowerCase()] = true;
-                 }
+                 const xml = new DOMParser().parseFromString(String(capabilities || ''), 'text/xml');
+                 Array.from(xml.getElementsByTagNameNS('*', 'Layer')).forEach(function(layer) {
+                     const children = Array.from(layer.children);
+                     const name = children.find(function(child) { return child.localName === 'Name'; });
+                     const value = name ? name.textContent.trim().split(':').pop() : '';
+                     if (value.indexOf(siteKey + '_') !== 0) return;
+                     const id = value.slice(siteKey.length + 1).toLowerCase();
+                     if (!/^[a-z0-9_]+$/.test(id)) return;
+                     const dimension = children.find(function(child) {
+                         return (child.localName === 'Dimension' || child.localName === 'Extent') &&
+                             String(child.getAttribute('name')).toLowerCase() === 'time';
+                     });
+                     found[id] = { id: id, frames: _nwsRadarFrameTimes(dimension) };
+                 });
                  const ids = Object.keys(found).sort(function(a, b) {
                      const ai = NWS_RADAR_PRODUCT_ORDER.indexOf(a);
                      const bi = NWS_RADAR_PRODUCT_ORDER.indexOf(b);
                      return (ai < 0 ? 999 : ai) - (bi < 0 ? 999 : bi) || a.localeCompare(b);
                  });
-                 return { products: ids.map(function(id) { return { id: id }; }) };
+                 return { products: ids.map(function(id) { return found[id]; }) };
              }).then(function(payload) {
                  if (requestId !== singleSiteRadarProductRequestId ||
                      !radarSingleSiteEnabled || !isAdvancedDataComplexity() ||
@@ -28909,6 +28977,7 @@
              ? L_ref.tileLayer.wms(url.wmsUrl, {
                  // WMS request parameters
                  layers: url.layers,
+                 time: url.time || '',
                  styles: '',
                  format: 'image/png',
                  transparent: true,
@@ -28951,6 +29020,18 @@
 
     function _ensureLiveRadarLayer() {
         if (!reportingMap || !window.L || historicalRadarState.active) return;
+        if (liveRadarState.source === 'single') {
+            stopLiveRadarPlayback();
+            if (reportingRadarLayer && reportingMap.hasLayer(reportingRadarLayer)) {
+                reportingMap.removeLayer(reportingRadarLayer);
+            }
+            reportingRadarLayer = null;
+            reportingRadarLayerMode = 'live';
+            reportingRadarSite = null;
+            liveRadarState = { active: false, frames: [], pastCount: 0, currentIndex: 0, index: 0, timestampMs: 0 };
+            liveRadarInitialLoadComplete = false;
+            _renderLiveRadarControls();
+        }
         if (liveRadarState.active && liveRadarState.frames.length) {
             if (reportingRadarLayerMode !== 'live' || !reportingRadarLayer) {
                 _setLiveRadarFrame(liveRadarState.index);
