@@ -21035,6 +21035,7 @@
     }
 
     function syncReportingMapLayers() {
+        if (!_singleSiteCellsActive()) _resetSingleSiteCells('');
         if (!reportingMap) return;
         syncReportingMapDayNightState();
         const webcamsWereOnMap = !!webcamLayer && reportingMap.hasLayer(webcamLayer);
@@ -21411,7 +21412,7 @@
              if (cb) cb.checked = radarSingleSiteEnabled;
              if (radarSingleSiteEnabled) stopLiveRadarPlayback();
              localStorage.setItem('report_radar_single_site', radarSingleSiteEnabled ? '1' : '0');
-             if (!radarSingleSiteEnabled) singleSiteRadarTargetLocation = null;
+             if (!radarSingleSiteEnabled) { singleSiteRadarTargetLocation = null; _resetSingleSiteCells(''); }
              singleSiteRadarRequestId++;
              singleSiteRadarProductRequestId++;
              singleSiteRadarRequestKey = '';
@@ -21431,6 +21432,8 @@
                  return String(item.id || '').toUpperCase() === String(siteId || '').toUpperCase();
              });
              if (!site) return;
+             if (String(reportingRadarSite && reportingRadarSite.id || '').toUpperCase() !== String(site.id || '').toUpperCase())
+                 _resetSingleSiteCells(site.id);
              reportingRadarSite = site;
              singleSiteRadarRequestKey = singleSiteRadarLocationKey;
              singleSiteRadarProductRequestId++;
@@ -28016,6 +28019,7 @@
             if (reportingRadarLayerMode !== 'single' || !reportingRadarLayer ||
                 typeof reportingRadarLayer.setParams !== 'function') return;
             reportingRadarLayer.setParams({ time: new Date(liveRadarState.timestampMs).toISOString() });
+            _syncSingleSiteCells();
             return;
         }
         _scheduleLiveRadarPrefetch(safeIndex);
@@ -28229,11 +28233,120 @@
              }))).sort(function(a, b) { return a - b; });
          }
 
+    // Tracking has its own site + reflectivity-time state; displayed products
+    // and the viewport never enter its cache key. Browser work is drawing only.
+    const singleSiteCellState = {site:'', key:'', generation:0, controller:null,
+        pending:false, cache:new Map(), overlay:null};
+    function _cellTrackingStatus(text) {
+        let el=document.getElementById('single-site-cell-status');
+        if(!el) {
+            const mapElement=document.getElementById('reporting-map');
+            if(!mapElement)return;
+            el=document.createElement('span'); el.id='single-site-cell-status';
+            el.setAttribute('role','status');
+            el.style.cssText='position:absolute;left:10px;bottom:46px;z-index:1000;max-width:min(270px,70%);font-size:11px;color:#d8e2e9;background:rgba(16,29,38,0.9);border-radius:5px;padding:5px 7px;pointer-events:none;';
+            mapElement.appendChild(el);
+        }
+        el.textContent=text||''; el.hidden=!text;
+    }
+    function _resetSingleSiteCells(site) {
+        const state=singleSiteCellState;
+        state.generation++; if(state.controller)state.controller.abort();
+        state.controller=null;state.pending=false;state.key='';state.site=String(site||'').toLowerCase();
+        if(state.overlay){state.overlay.clearLayers();if(reportingMap&&reportingMap.hasLayer(state.overlay))reportingMap.removeLayer(state.overlay);}
+        _cellTrackingStatus('');
+    }
+    function _singleSiteCellsActive() {
+        return !!(reportingMap&&window.L&&radarVisible&&radarSingleSiteEnabled&&
+            isAdvancedDataComplexity()&&!historicalRadarState.active&&
+            reportingRadarLayerMode==='single'&&liveRadarState.source==='single'&&reportingRadarSite);
+    }
+    function _drawSingleSiteCells(payload) {
+        const state=singleSiteCellState,L_ref=window.L;
+        if(!_singleSiteCellsActive())return;
+        if(!state.overlay)state.overlay=L_ref.geoJSON(null,{
+            renderer:L_ref.canvas({padding:0.15}),
+            style:function(feature){return {color:feature.properties.motion?'#fdd35b':'#70eeff',
+                weight:feature.properties.motion?2:1.5,fillOpacity:0.06,interactive:!feature.properties.motion};},
+            onEachFeature:function(feature,layer){
+                if(feature.properties.motion)return;
+                const c=feature.properties.cell,label=document.createElement('span');
+                label.textContent=c.id + (c.speedMph!=null&&c.headingDegrees!=null
+                    ? ' · est. '+c.speedMph+' mph → '+c.headingDegrees+'°' : ' · motion unconfirmed');
+                layer.bindTooltip(label,{permanent:true,direction:'center',opacity:0.9});
+                const detail=document.createElement('span');
+                detail.textContent='Estimated cell: '+c.id+'; '+c.areaKm2+' km²; '+c.matchedScans+
+                    ' matched reflectivity scans; '+c.confidence+' confidence. Not official NWS storm tracks or safety guidance.';
+                layer.bindPopup(detail);
+            }
+        });
+        state.overlay.clearLayers();
+        if(payload.status!=='ok'){
+            if(reportingMap.hasLayer(state.overlay))reportingMap.removeLayer(state.overlay);
+            _cellTrackingStatus('Tracking unavailable'+(payload.reason?': '+payload.reason:''));return;
+        }
+        const features=[];
+        (payload.cells||[]).forEach(function(c){
+            if(!c.geometry)return;
+            features.push({type:'Feature',geometry:c.geometry,properties:{cell:c,motion:false}});
+            if(c.motionGeometry&&c.speedMph!=null&&c.headingDegrees!=null)
+                features.push({type:'Feature',geometry:c.motionGeometry,properties:{motion:true}});
+        });
+        state.overlay.addData({type:'FeatureCollection',features:features});
+        if(!reportingMap.hasLayer(state.overlay))state.overlay.addTo(reportingMap);
+        _cellTrackingStatus('Estimated tracks · reflectivity '+new Date(payload.timestamp).toLocaleTimeString()+
+            ' · '+(payload.cells||[]).length+' cells · not official NWS tracks or safety guidance');
+    }
+    function _syncSingleSiteCells() {
+        if(!_singleSiteCellsActive()){_resetSingleSiteCells('');return;}
+        const state=singleSiteCellState,site=String(reportingRadarSite.id||'').toLowerCase();
+        if(state.site!==site)_resetSingleSiteCells(site);
+        const reflectivity=['sr_bref','bref_raw','bref1','brefl'].map(function(id){
+            return singleSiteRadarProducts.find(function(p){return p.id===id&&Array.isArray(p.frames)&&p.frames.length;});
+        }).find(Boolean);
+        const displayed=liveRadarState.timestampMs;
+        const frames=reflectivity?reflectivity.frames.filter(function(t){return t<=displayed;}):[];
+        const timestamp=frames.length?frames[frames.length-1]:0;
+        if(!timestamp||displayed-timestamp>15*60000){
+            _resetSingleSiteCells(site);_cellTrackingStatus('Tracking unavailable: no corresponding past reflectivity scan');return;
+        }
+        const key=site+':'+timestamp;
+        if(state.key===key)return; // Product switches keep both overlay and pending request.
+        if(state.controller)state.controller.abort();
+        const generation=++state.generation;state.key=key;state.pending=false;
+        if(state.overlay)state.overlay.clearLayers(); // Never draw latest tracks over older frames.
+        const cached=state.cache.get(key);
+        if(cached){_drawSingleSiteCells(cached);return;}
+        const controller=new AbortController();state.controller=controller;state.pending=true;
+        _cellTrackingStatus('Checking reflectivity tracks…');
+        fetch(WEATHER_WORKER_URL+'/api/weather/radar/cells?site='+encodeURIComponent(site)+
+            '&time='+encodeURIComponent(new Date(timestamp).toISOString()),{signal:controller.signal,cache:'no-store'})
+        .then(function(response){if(!response.ok)throw new Error('Tracking service unavailable');return response.json();})
+        .then(function(payload){
+            if(generation!==state.generation||state.key!==key||!_singleSiteCellsActive()||
+                String(reportingRadarSite.id||'').toLowerCase()!==site)return;
+            if(payload.status==='ok'&&(String(payload.site||'').toLowerCase()!==site||Date.parse(payload.timestamp)!==timestamp))
+                throw new Error('Tracking response does not match the displayed scan');
+            // Failures are not pinned in the playback cache; later refresh can retry.
+            if(payload.status==='ok'){
+                state.cache.set(key,payload);
+                while(state.cache.size>64)state.cache.delete(state.cache.keys().next().value);
+            }else state.key='';
+            _drawSingleSiteCells(payload);
+        }).catch(function(error){
+            if(generation!==state.generation||error.name==='AbortError')return;
+            state.key='';_drawSingleSiteCells({status:'unavailable',reason:error.message});
+        }).finally(function(){if(generation===state.generation){state.pending=false;state.controller=null;}});
+    }
+
          function _activateSingleSiteRadarFrames(product, site) {
              const key = String(site && site.id || '') + ':' + String(product && product.id || '');
-             const sameSource = liveRadarState.source === 'single' && liveRadarState.sourceKey === key;
+             // Product switches preserve the selected chronological position.
+             const sameSource = liveRadarState.source === 'single' &&
+                 String(liveRadarState.sourceKey || '').split(':')[0] === String(site && site.id || '');
              const previousTimestamp = sameSource ? liveRadarState.timestampMs : 0;
-             const followLatest = !sameSource || liveRadarState.index === liveRadarState.currentIndex;
+             const productChanged = sameSource && liveRadarState.sourceKey !== key;
+             const followLatest = !sameSource || (!productChanged && liveRadarState.index === liveRadarState.currentIndex);
              stopLiveRadarPlayback();
              liveRadarRequestId++; // Ignore in-flight LibreWXR metadata after a site switch.
              if (liveRadarMetadataRetryTimer) clearTimeout(liveRadarMetadataRetryTimer);
@@ -28245,7 +28358,7 @@
              const index = followLatest ? currentIndex : _liveRadarNearestFrameIndex(frames, previousTimestamp, currentIndex);
              liveRadarState = { active: true, source: 'single', sourceKey: key,
                  frames: frames, pastCount: frames.length, currentIndex: currentIndex,
-                 index: index, timestampMs: frames[index] || 0 };
+                 index: index, timestampMs: productChanged && previousTimestamp ? previousTimestamp : (frames[index] || 0) };
              liveRadarInitialLoadComplete = frames.length > 0;
          }
 
@@ -28645,6 +28758,8 @@
     }
 
     function _replaceReportingRadarLayer(url, mode, site, retryAttempt, preserveCurrentHistoricalFrame) {
+        if (mode !== 'single') _resetSingleSiteCells('');
+        else if (String(site && site.id || '').toLowerCase() !== singleSiteCellState.site) _resetSingleSiteCells(site && site.id);
         if (!reportingMap || !window.L) return;
         const L_ref = window.L;
          const oldLayer = reportingRadarLayer;
@@ -29014,11 +29129,13 @@
              reportingMap.removeLayer(oldLayer);
          }
          if (radarVisible) nextLayer.addTo(reportingMap);
+         _syncSingleSiteCells();
          _updateReportingMapAttribution();
          _renderLiveRadarControls();
     }
 
     function _ensureLiveRadarLayer() {
+        _resetSingleSiteCells('');
         if (!reportingMap || !window.L || historicalRadarState.active) return;
         if (liveRadarState.source === 'single') {
             stopLiveRadarPlayback();
@@ -30000,6 +30117,7 @@
             return;
         }
         if (!isAdvancedDataComplexity() || !radarSingleSiteEnabled) {
+            _resetSingleSiteCells('');
             singleSiteRadarRequestId++;
             singleSiteRadarRequestKey = '';
             singleSiteRadarLocationKey = '';
@@ -30067,6 +30185,8 @@
                 setSingleSiteRadarStatus('No nearby site; using mosaic');
                 return;
             }
+            if (String(reportingRadarSite && reportingRadarSite.id || '').toUpperCase() !== String(site.id || '').toUpperCase())
+                _resetSingleSiteCells(site.id);
             reportingRadarSite = site;
             singleSiteRadarLocationKey = locationKey;
             singleSiteRadarRequestKey = locationKey;
@@ -30090,7 +30210,7 @@
         radarVisible = cb ? cb.checked : !radarVisible;
         if (cb) cb.checked = radarVisible;
         localStorage.setItem('report_radar_on', radarVisible ? '1' : '0');
-        if (!radarVisible) _cancelLiveRadarLayerTransition();
+        if (!radarVisible) { _cancelLiveRadarLayerTransition(); _resetSingleSiteCells(''); }
         if (reportingRadarLayer && reportingMap) {
             if (radarVisible) {
                 reportingRadarLayer.addTo(reportingMap);
