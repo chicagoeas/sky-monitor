@@ -28236,9 +28236,10 @@
     // Tracking has its own site + reflectivity-time state; displayed products
     // and the viewport never enter its cache key. Browser work is drawing only.
     const singleSiteCellState = {site:'', key:'', generation:0, controller:null,
-        pending:false, cache:new Map(), overlay:null, loadedSite:'', loadingShown:false};
+        pending:false, cache:new Map(), overlay:null, loadedSite:'', loadingShown:false,
+        retryKey:'', retryCount:0, retryTimer:null};
     // Dots and arrows are hidden when the map is zoomed out past this level.
-    const SINGLE_SITE_CELL_MIN_ZOOM = 8;
+    const SINGLE_SITE_CELL_MIN_ZOOM = 7;
     const SINGLE_SITE_CELL_LOADING_TEXT = 'Loading storm cells\u2026';
     function _singleSiteCellsZoomVisible() {
         if(!reportingMap||!reportingMap.getZoom)return false;
@@ -28256,6 +28257,24 @@
             // Leave any other radar message that replaced ours in place.
             if(el&&el.textContent===SINGLE_SITE_CELL_LOADING_TEXT)_setHistoricalRadarStatus('');
         }
+    }
+    // A failed load is tried again a few times on its own instead of waiting
+    // for the next radar frame, which can be minutes away.
+    function _singleSiteCellsFailed(key,reason) {
+        const state=singleSiteCellState;
+        state.key='';
+        const count=state.retryKey===key?state.retryCount:0;
+        if(state.retryTimer){clearTimeout(state.retryTimer);state.retryTimer=null;}
+        if(count>=3){
+            state.retryKey='';state.retryCount=0;
+            _drawSingleSiteCells({status:'unavailable',reason:reason});return;
+        }
+        state.retryKey=key;state.retryCount=count+1;
+        const generation=state.generation;
+        state.retryTimer=setTimeout(function(){
+            state.retryTimer=null;
+            if(generation===state.generation)_syncSingleSiteCells();
+        },3000*(count+1));
     }
     function _stormCellHeadingText(degrees) {
         const dirs=['N','NNE','NE','ENE','E','ESE','SE','SSE','S','SSW','SW','WSW','W','WNW','NW','NNW'];
@@ -28322,6 +28341,7 @@
         const state=singleSiteCellState;
         state.generation++; if(state.controller)state.controller.abort();
         state.controller=null;state.pending=false;state.key='';state.site=String(site||'').toLowerCase();
+        if(state.retryTimer){clearTimeout(state.retryTimer);state.retryTimer=null;}
         if(state.overlay){state.overlay.clearLayers();if(reportingMap&&reportingMap.hasLayer(state.overlay))reportingMap.removeLayer(state.overlay);}
         _closeStormCellPopup();_setSingleSiteCellLoading(false);
         _cellTrackingStatus('');
@@ -28391,6 +28411,7 @@
         if(state.key===key)return; // Product switches keep both overlay and pending request.
         if(state.controller)state.controller.abort();
         const generation=++state.generation;state.key=key;state.pending=false;
+        if(state.retryTimer){clearTimeout(state.retryTimer);state.retryTimer=null;}
         if(state.overlay)state.overlay.clearLayers(); // Never draw latest tracks over older frames.
         const cached=state.cache.get(key);
         if(cached){_drawSingleSiteCells(cached);return;}
@@ -28410,11 +28431,12 @@
             if(payload.status==='ok'){
                 state.cache.set(key,payload);
                 while(state.cache.size>64)state.cache.delete(state.cache.keys().next().value);
-            }else state.key='';
+                state.retryKey='';state.retryCount=0;
+            }else{_singleSiteCellsFailed(key,payload.reason);return;}
             _drawSingleSiteCells(payload);
         }).catch(function(error){
             if(generation!==state.generation||error.name==='AbortError')return;
-            state.key='';_drawSingleSiteCells({status:'unavailable',reason:error.message});
+            _singleSiteCellsFailed(key,error.message);
         }).finally(function(){if(generation===state.generation){state.pending=false;state.controller=null;}});
     }
 
