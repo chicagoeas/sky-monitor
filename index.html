@@ -19440,7 +19440,7 @@
         );
         if (title) title.innerHTML = reportingPopupTitleHtml(entry);
         if (typeof entry.refreshPopupTiming === 'function') {
-            entry.refreshPopupTiming(Date.now());
+            entry.refreshPopupTiming(reportingFrameTimestampMs() || Date.now());
         }
     }
 
@@ -19656,9 +19656,15 @@
     }
 
     function reportingPopupEntryHasEnded(entry, nowMs) {
-        // Archive cards describe a past frame and must not expire against now.
-        if (entry.archived || historicalRadarState.active) return false;
+        // Past frames on the live slider use the same clock as historical mode.
+        // An archived deep link without a selected frame keeps its original card.
+        const frameMs = reportingFrameTimestampMs();
+        if (entry.archived && !frameMs) return false;
+        const referenceMs = frameMs || nowMs;
         const props = reportingPopupLiveProperties(entry);
+        if (frameMs && entry.source === 'custom-skymonitor') {
+            return !isCustomAlertActiveAt(props, frameMs);
+        }
         const status = String(props.status_en || props.status || props.state || '')
             .trim().toLowerCase();
         // NWS "EXP" means "will expire at the stated time"; the end-time
@@ -19672,12 +19678,12 @@
             props.replacedBy || props.replacedAt) return true;
         if (entry.source === 'custom-skymonitor' &&
             !isCustomAlertCurrentlyActive(props)) return true;
-        if (entry.source === 'nws' && isInactiveNwsAlertProperties(props, nowMs)) return true;
+        if (entry.source === 'nws' && isInactiveNwsAlertProperties(props, referenceMs)) return true;
         const expiry = entry.expires || allOfficialAlertExpiryValue(
             props, entry.source === 'environment-canada' ? 'CA' : 'US'
         );
         const endDate = parseReportDate(expiry);
-        return !!endDate && endDate.getTime() <= nowMs;
+        return !!endDate && endDate.getTime() <= referenceMs;
     }
 
     function prepareReportingPopupLiveTiming(entry) {
@@ -19685,7 +19691,7 @@
         if (!['nws', 'environment-canada', 'custom-skymonitor'].includes(entry.source)) return;
         const prefix = String(entry.meta || '').split(/\s*·\s*(?:Starts in|Expires|Expired)\b/i)[0];
         entry.refreshPopupTiming = function(nowMs) {
-            if (this.archived || historicalRadarState.active) return;
+            if (this.archived || reportingFrameIsPast()) return;
             const props = reportingPopupLiveProperties(this);
             if (this.source === 'custom-skymonitor') {
                 const timing = formatCustomSkyAlertTiming(props);
@@ -19709,7 +19715,7 @@
             if (!latest && previous.layer && reportingMap &&
                 reportingMap.hasLayer(previous.layer)) latest = previous;
             if (!latest || !reportingPopupSourceIsVisible(latest.source) ||
-                (latest.archived && !previous.archived && !historicalRadarState.active) ||
+                (latest.archived && !previous.archived && !reportingFrameIsPast()) ||
                 reportingPopupEntryHasEnded(latest, nowMs)) {
                 const card = previous._popupId && document.getElementById(previous._popupId);
                 if (card) card.remove();
@@ -19802,7 +19808,8 @@
         }
         let popupEntryCount = nearby.length;
         const refreshPopupTimings = function() {
-            const nowMs = Date.now();
+            const wallNowMs = Date.now();
+            const nowMs = reportingFrameTimestampMs() || wallNowMs;
             if (!reconcileOpenReportingPopupEntries(nearby, nowMs, latlng)) {
                 reportingMap.closePopup(popup);
                 return;
@@ -19819,11 +19826,11 @@
                 if (typeof entry.refreshPopupTiming === 'function') {
                     entry.refreshPopupTiming(nowMs);
                 }
-                if (typeof entry.refreshPopupData === 'function') {
+                if (!reportingFrameIsPast() && typeof entry.refreshPopupData === 'function') {
                     if (!entry._lastPopupDataRefreshMs) {
-                        entry._lastPopupDataRefreshMs = nowMs;
-                    } else if (nowMs - entry._lastPopupDataRefreshMs >= 60000) {
-                        entry._lastPopupDataRefreshMs = nowMs;
+                        entry._lastPopupDataRefreshMs = wallNowMs;
+                    } else if (wallNowMs - entry._lastPopupDataRefreshMs >= 60000) {
+                        entry._lastPopupDataRefreshMs = wallNowMs;
                         entry.refreshPopupData(latlng).catch(function() {});
                     }
                 }
