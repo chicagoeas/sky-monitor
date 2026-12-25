@@ -2043,9 +2043,8 @@
         .reporting-context-site svg,
         .reporting-context-coords svg { flex: 0 0 auto; color: var(--primary); }
         .reporting-context-site.is-selected { color: var(--primary); }
-        .reporting-context-site:disabled { cursor: default; }
-        .reporting-context-site:not(:disabled):hover,
-        .reporting-context-site:not(:disabled):focus-visible,
+        .reporting-context-site:hover,
+        .reporting-context-site:focus-visible,
         .reporting-context-coords:hover,
         .reporting-context-coords:focus-visible {
             background: rgba(79,195,247,0.16); outline: none;
@@ -19585,26 +19584,41 @@
         return 12742 * Math.asin(Math.min(1, Math.sqrt(a)));
     }
 
-    function _reportingContextCanSelectRadar() {
+    function _reportingContextRadarIsLive() {
         return !historicalRadarState.active && isSingleSiteRadarAvailable() &&
             radarVisible && radarSingleSiteEnabled;
     }
 
+    // Opens the chosen site from any radar mode: past radar returns to live,
+    // the radar layer is switched on, and Single Site is enabled if needed.
     function _reportingContextSelectRadar(site) {
-        if (!site || !_reportingContextCanSelectRadar()) return;
-        const siteId = String(site.id || '').toUpperCase();
-        const sameId = function(item) {
-            return String(item && item.id || '').toUpperCase() === siteId;
-        };
-        // selectSingleSiteRadar only accepts sites that are on the map, and
-        // the zoomed-out view shows a reduced set, so add this one if needed.
-        if (!singleSiteRadarAllSites.some(sameId)) singleSiteRadarAllSites.push(site);
-        if (!singleSiteRadarSites.some(sameId)) {
-            singleSiteRadarSites.push(singleSiteRadarAllSites.find(sameId) || site);
-        }
-        singleSiteRadarRequestId++;
-        selectSingleSiteRadar(siteId);
+        if (!site || !reportingMap || !isSingleSiteRadarAvailable()) return;
+        const la = Number(site.lat);
+        const lo = Number(site.lon);
+        if (!isFinite(la) || !isFinite(lo)) return;
         closeReportingMapContextMenu();
+        const target = { lat: la, lon: lo };
+        // Aiming the "nearest radar" lookup at the site's own position makes
+        // the normal Single Site flow load exactly this site.
+        singleSiteRadarTargetLocation = target;
+        if (historicalRadarState.active) deactivateHistoricalRadarMode();
+        if (!radarVisible) {
+            const radarCb = document.getElementById('radar-toggle-cb');
+            if (radarCb) radarCb.checked = true;
+            toggleReportingRadar();
+        }
+        if (!radarSingleSiteEnabled) {
+            const siteCb = document.getElementById('single-site-radar-cb');
+            if (siteCb) siteCb.checked = true;
+            toggleSingleSiteRadar();
+        }
+        singleSiteRadarTargetLocation = target;
+        singleSiteRadarRequestId++;
+        singleSiteRadarRequestKey = '';
+        singleSiteRadarLocationKey = '';
+        setSingleSiteRadarStatus('Loading ' + _radarSiteDisplayId(site) + '\u2026');
+        updateSingleSiteRadarControl();
+        setReportingRadarLayerForLocation();
     }
 
     function _reportingContextCopy(text) {
@@ -19640,7 +19654,7 @@
             row.appendChild(note);
             return;
         }
-        const canSelect = _reportingContextCanSelectRadar();
+        const canSelect = _reportingContextRadarIsLive();
         const selectedId = String(reportingRadarSite && reportingRadarSite.id || '').toUpperCase();
         sites.forEach(function(site) {
             const displayId = _radarSiteDisplayId(site);
@@ -19650,12 +19664,8 @@
                 (canSelect && String(site.id || '').toUpperCase() === selectedId ? ' is-selected' : '');
             button.innerHTML = REPORTING_CONTEXT_RADAR_ICON + '<span>' + escapeHtml(displayId) + '</span>';
             button.title = displayId + (site.name ? ' \u00B7 ' + site.name : '');
-            if (canSelect) {
-                button.setAttribute('aria-label', 'Show ' + displayId + ' radar');
-                button.addEventListener('click', function() { _reportingContextSelectRadar(site); });
-            } else {
-                button.disabled = true;
-            }
+            button.setAttribute('aria-label', 'Open ' + displayId + ' radar');
+            button.addEventListener('click', function() { _reportingContextSelectRadar(site); });
             row.appendChild(button);
         });
     }
