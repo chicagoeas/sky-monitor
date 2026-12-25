@@ -28237,17 +28237,10 @@
     // and the viewport never enter its cache key. Browser work is drawing only.
     const singleSiteCellState = {site:'', key:'', generation:0, controller:null,
         pending:false, cache:new Map(), overlay:null};
-    function _cellTrackingStatus(text) {
-        let el=document.getElementById('single-site-cell-status');
-        if(!el) {
-            const mapElement=document.getElementById('reporting-map');
-            if(!mapElement)return;
-            el=document.createElement('span'); el.id='single-site-cell-status';
-            el.setAttribute('role','status');
-            el.style.cssText='position:absolute;left:10px;bottom:46px;z-index:1000;max-width:min(270px,70%);font-size:11px;color:#d8e2e9;background:rgba(16,29,38,0.9);border-radius:5px;padding:5px 7px;pointer-events:none;';
-            mapElement.appendChild(el);
-        }
-        el.textContent=text||''; el.hidden=!text;
+    function _cellTrackingStatus() {
+        // Tracking stays on the map as dots and vectors, never a status banner.
+        const el=document.getElementById('single-site-cell-status');
+        if(el)el.remove();
     }
     function _resetSingleSiteCells(site) {
         const state=singleSiteCellState;
@@ -28266,14 +28259,18 @@
         if(!_singleSiteCellsActive())return;
         if(!state.overlay)state.overlay=L_ref.geoJSON(null,{
             renderer:L_ref.canvas({padding:0.15}),
-            style:function(feature){return {color:feature.properties.motion?'#fdd35b':'#70eeff',
-                weight:feature.properties.motion?2:1.5,fillOpacity:0.06,interactive:!feature.properties.motion};},
+            pointToLayer:function(feature,latlng){
+                return L_ref.circleMarker(latlng,{radius:6,color:'#fff',weight:2,
+                    fillColor:'#fff',fillOpacity:1,interactive:true});
+            },
+            style:function(feature){return {color:'#fff',weight:1.8,opacity:0.85,
+                fillOpacity:1,interactive:!feature.properties.motion};},
             onEachFeature:function(feature,layer){
                 if(feature.properties.motion)return;
                 const c=feature.properties.cell,label=document.createElement('span');
                 label.textContent=c.id + (c.speedMph!=null&&c.headingDegrees!=null
                     ? ' · est. '+c.speedMph+' mph → '+c.headingDegrees+'°' : ' · motion unconfirmed');
-                layer.bindTooltip(label,{permanent:true,direction:'center',opacity:0.9});
+                layer.bindTooltip(label,{permanent:false,direction:'top',opacity:0.9});
                 const detail=document.createElement('span');
                 detail.textContent='Estimated cell: '+c.id+'; '+c.areaKm2+' km²; '+c.matchedScans+
                     ' matched reflectivity scans; '+c.confidence+' confidence. Not official NWS storm tracks or safety guidance.';
@@ -28287,15 +28284,16 @@
         }
         const features=[];
         (payload.cells||[]).forEach(function(c){
-            if(!c.geometry)return;
-            features.push({type:'Feature',geometry:c.geometry,properties:{cell:c,motion:false}});
+            if(!Array.isArray(c.centroid)||c.centroid.length!==2||
+                !c.centroid.every(Number.isFinite))return;
+            features.push({type:'Feature',geometry:{type:'Point',coordinates:c.centroid},
+                properties:{cell:c,motion:false}});
             if(c.motionGeometry&&c.speedMph!=null&&c.headingDegrees!=null)
                 features.push({type:'Feature',geometry:c.motionGeometry,properties:{motion:true}});
         });
         state.overlay.addData({type:'FeatureCollection',features:features});
         if(!reportingMap.hasLayer(state.overlay))state.overlay.addTo(reportingMap);
-        _cellTrackingStatus('Estimated tracks · reflectivity '+new Date(payload.timestamp).toLocaleTimeString()+
-            ' · '+(payload.cells||[]).length+' cells · not official NWS tracks or safety guidance');
+        _cellTrackingStatus();
     }
     function _syncSingleSiteCells() {
         if(!_singleSiteCellsActive()){_resetSingleSiteCells('');return;}
