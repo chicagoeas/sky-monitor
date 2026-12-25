@@ -28236,7 +28236,83 @@
     // Tracking has its own site + reflectivity-time state; displayed products
     // and the viewport never enter its cache key. Browser work is drawing only.
     const singleSiteCellState = {site:'', key:'', generation:0, controller:null,
-        pending:false, cache:new Map(), overlay:null};
+        pending:false, cache:new Map(), overlay:null, loadedSite:'', loadingShown:false};
+    // Dots and arrows are hidden when the map is zoomed out past this level.
+    const SINGLE_SITE_CELL_MIN_ZOOM = 8;
+    const SINGLE_SITE_CELL_LOADING_TEXT = 'Loading storm cells\u2026';
+    function _singleSiteCellsZoomVisible() {
+        if(!reportingMap||!reportingMap.getZoom)return false;
+        const zoom=Number(reportingMap.getZoom());
+        return isFinite(zoom)&&zoom>=SINGLE_SITE_CELL_MIN_ZOOM;
+    }
+    function _setSingleSiteCellLoading(show) {
+        const state=singleSiteCellState,el=document.getElementById('historical-radar-status');
+        if(show){
+            if(!_singleSiteCellsZoomVisible())return;
+            state.loadingShown=true;
+            _setHistoricalRadarStatus(SINGLE_SITE_CELL_LOADING_TEXT,'#9edfff');
+        }else if(state.loadingShown){
+            state.loadingShown=false;
+            // Leave any other radar message that replaced ours in place.
+            if(el&&el.textContent===SINGLE_SITE_CELL_LOADING_TEXT)_setHistoricalRadarStatus('');
+        }
+    }
+    function _stormCellHeadingText(degrees) {
+        const dirs=['N','NNE','NE','ENE','E','ESE','SE','SSE','S','SSW','SW','WSW','W','WNW','NW','NNW'];
+        return dirs[Math.round((((Number(degrees)%360)+360)%360)/22.5)%16];
+    }
+    function _stormCellHasMotion(cell) {
+        return !!(cell&&cell.motionGeometry&&cell.speedMph!=null&&cell.headingDegrees!=null&&
+            isFinite(Number(cell.speedMph))&&isFinite(Number(cell.headingDegrees)));
+    }
+    function _stormCellMotionText(cell) {
+        return _stormCellHasMotion(cell)
+            ? 'Heading: '+_stormCellHeadingText(cell.headingDegrees)+' at '+Math.round(Number(cell.speedMph))+' mph'
+            : 'No movement detected';
+    }
+    function _buildStormCellPopup(cell) {
+        const moving=_stormCellHasMotion(cell);
+        const row=moving
+            ? '<p><b>Heading:</b> '+escapeHtml(_stormCellHeadingText(cell.headingDegrees))+' at '+
+                escapeHtml(String(Math.round(Number(cell.speedMph))))+' mph</p>'
+            : '<p>No movement detected</p>';
+        return '<div class="reporting-popup-shell storm-cell-popup">'+
+            '<div class="reporting-popup-header">Storm Cell</div>'+
+            '<div class="reporting-popup-scroll">'+
+            '<div class="road-conditions-popup-card" style="border-left-color:#4fc3f7;">'+
+            '<div class="road-conditions-popup-rating">'+
+            '<span class="road-conditions-popup-chip" style="background:#fff;"></span>'+
+            'Cell '+escapeHtml(String(cell.label||cell.id||''))+'</div>'+
+            '<div class="road-conditions-popup-rows">'+row+'</div>'+
+            '<div class="road-conditions-popup-credit">Estimated from radar. Not an official NWS storm track.</div>'+
+            '</div></div></div>';
+    }
+    function _openStormCellPopup(cell,latlng) {
+        if(!reportingMap||!window.L)return;
+        window.L.popup({className:'reporting-map-popup',maxWidth:340,minWidth:190,closeButton:true,
+            autoPan:true,keepInView:false,autoPanPadding:[48,42],
+            autoPanPaddingTopLeft:[54,54],autoPanPaddingBottomRight:[14,42]
+        }).setLatLng(latlng).setContent(_buildStormCellPopup(cell)).openOn(reportingMap);
+    }
+    function _closeStormCellPopup() {
+        if(!reportingMap)return;
+        try{
+            const popup=reportingMap._popup,el=popup&&popup.getElement&&popup.getElement();
+            if(el&&el.querySelector('.storm-cell-popup'))reportingMap.closePopup(popup);
+        }catch(error){}
+    }
+    // Show or hide the drawn cells when the zoom level crosses the limit.
+    function _refreshSingleSiteCellsForZoom() {
+        const state=singleSiteCellState;
+        if(!reportingMap||!state.overlay)return;
+        const show=_singleSiteCellsActive()&&_singleSiteCellsZoomVisible()&&state.overlay.getLayers().length>0;
+        if(show){if(!reportingMap.hasLayer(state.overlay))state.overlay.addTo(reportingMap);}
+        else{
+            if(reportingMap.hasLayer(state.overlay))reportingMap.removeLayer(state.overlay);
+            _closeStormCellPopup();
+            if(!_singleSiteCellsZoomVisible())_setSingleSiteCellLoading(false);
+        }
+    }
     function _cellTrackingStatus() {
         // Tracking stays on the map as dots and vectors, never a status banner.
         const el=document.getElementById('single-site-cell-status');
@@ -28247,6 +28323,7 @@
         state.generation++; if(state.controller)state.controller.abort();
         state.controller=null;state.pending=false;state.key='';state.site=String(site||'').toLowerCase();
         if(state.overlay){state.overlay.clearLayers();if(reportingMap&&reportingMap.hasLayer(state.overlay))reportingMap.removeLayer(state.overlay);}
+        _closeStormCellPopup();_setSingleSiteCellLoading(false);
         _cellTrackingStatus('');
     }
     function _singleSiteCellsActive() {
@@ -28267,17 +28344,16 @@
                 fillOpacity:1,interactive:!feature.properties.motion};},
             onEachFeature:function(feature,layer){
                 if(feature.properties.motion)return;
-                const c=feature.properties.cell,label=document.createElement('span');
-                label.textContent=c.id + (c.speedMph!=null&&c.headingDegrees!=null
-                    ? ' · est. '+c.speedMph+' mph → '+c.headingDegrees+'°' : ' · motion unconfirmed');
-                layer.bindTooltip(label,{permanent:false,direction:'top',opacity:0.9});
-                const detail=document.createElement('span');
-                detail.textContent='Estimated cell: '+c.id+'; '+c.areaKm2+' km²; '+c.matchedScans+
-                    ' matched reflectivity scans; '+c.confidence+' confidence. Not official NWS storm tracks or safety guidance.';
-                layer.bindPopup(detail);
+                const c=feature.properties.cell;
+                layer.on('click',function(event){
+                    // Keep the map's own click handler from opening an alert box on top.
+                    if(event&&event.originalEvent)reportingPopupHandledEvents.add(event.originalEvent);
+                    _openStormCellPopup(c,(event&&event.latlng)||layer.getLatLng());
+                });
             }
         });
         state.overlay.clearLayers();
+        _closeStormCellPopup();_setSingleSiteCellLoading(false);
         if(payload.status!=='ok'){
             if(reportingMap.hasLayer(state.overlay))reportingMap.removeLayer(state.overlay);
             _cellTrackingStatus('Tracking unavailable'+(payload.reason?': '+payload.reason:''));return;
@@ -28288,11 +28364,14 @@
                 !c.centroid.every(Number.isFinite))return;
             features.push({type:'Feature',geometry:{type:'Point',coordinates:c.centroid},
                 properties:{cell:c,motion:false}});
-            if(c.motionGeometry&&c.speedMph!=null&&c.headingDegrees!=null)
+            if(_stormCellHasMotion(c))
                 features.push({type:'Feature',geometry:c.motionGeometry,properties:{motion:true}});
         });
         state.overlay.addData({type:'FeatureCollection',features:features});
-        if(!reportingMap.hasLayer(state.overlay))state.overlay.addTo(reportingMap);
+        state.loadedSite=state.site;
+        if(!_singleSiteCellsZoomVisible()){
+            if(reportingMap.hasLayer(state.overlay))reportingMap.removeLayer(state.overlay);
+        }else if(!reportingMap.hasLayer(state.overlay))state.overlay.addTo(reportingMap);
         _cellTrackingStatus();
     }
     function _syncSingleSiteCells() {
@@ -28317,6 +28396,8 @@
         if(cached){_drawSingleSiteCells(cached);return;}
         const controller=new AbortController();state.controller=controller;state.pending=true;
         _cellTrackingStatus('Checking reflectivity tracks…');
+        // Only the first load for a radar site shows the message, not every frame.
+        if(state.loadedSite!==site)_setSingleSiteCellLoading(true);
         fetch(WEATHER_WORKER_URL+'/api/weather/radar/cells?site='+encodeURIComponent(site)+
             '&time='+encodeURIComponent(new Date(timestamp).toISOString()),{signal:controller.signal,cache:'no-store'})
         .then(function(response){if(!response.ok)throw new Error('Tracking service unavailable');return response.json();})
@@ -31245,6 +31326,7 @@
             // invalidate an in-progress initial render and leave partial data.
         });
         reportingMap.on('zoomend', refreshSingleSiteRadarMarkersForZoom);
+        reportingMap.on('zoomend', _refreshSingleSiteCellsForZoom);
 
         // Daytime basemap — preserve the existing CARTO Voyager appearance.
         reportingMapDayBaseLayer = L_ref.tileLayer('https://{s}.basemaps.cartocdn.com/rastertiles/voyager_nolabels/{z}/{x}/{y}{r}.png?key=cb1_2ehr_1_46de56c8f59b2315b9ea2d11', {
