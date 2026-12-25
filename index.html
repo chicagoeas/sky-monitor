@@ -8996,11 +8996,12 @@
         var endValue = p.event_end_datetime || p.expiration_datetime || p.expires;
         var endMs = Date.parse(endValue || '');
         var nowMs = isFinite(Number(referenceMs)) ? Number(referenceMs) : Date.now();
-        return !isFinite(endMs) || endMs > nowMs;
+        return reportingAlertIssuedByFrame(p, nowMs, 'CA') &&
+            (!isFinite(endMs) || endMs > nowMs);
     }
 
-    function _groupEnvironmentCanadaAlertFeatures(features) {
-        var referenceMs = Date.now();
+    function _groupEnvironmentCanadaAlertFeatures(features, frameTimestampMs) {
+        var referenceMs = Number(frameTimestampMs) || Date.now();
         var groups = new Map();
         var ordered = [];
         (features || []).filter(function(feature) {
@@ -18361,6 +18362,56 @@
          index: 0,
          timestampMs: 0
     };
+    function reportingFrameTimestampMs() {
+        if (historicalRadarState.active) return Number(historicalRadarState.timestampMs) || 0;
+        if (liveRadarState.active && liveRadarState.index !== liveRadarState.currentIndex) {
+            return Number(liveRadarState.timestampMs) || 0;
+        }
+        return 0; // The Current frame keeps real-time alert behavior.
+    }
+
+    function reportingFrameIsPast() {
+        const timestamp = reportingFrameTimestampMs();
+        return !!timestamp && timestamp < Date.now();
+    }
+
+    function reportingFrameMatches(timestamp) {
+        return reportingFrameTimestampMs() === timestamp;
+    }
+
+    function reportingAlertIssuedByFrame(props, timestampMs, country) {
+        const value = country === 'CA'
+            ? props.publication_datetime || props.sent || props.issued_at
+            : props.sent || props.issue || props.issued_at || props.issued || props.effective;
+        const issued = parseReportDate(value);
+        return !issued || issued.getTime() <= timestampMs;
+    }
+
+    function reportingReportIsInFrame(value, timestampMs, maxAgeMs, requireTime) {
+        const date = parseReportDate(value);
+        if (!date) return !requireTime;
+        const age = timestampMs - date.getTime();
+        return age >= 0 && age <= maxAgeMs;
+    }
+
+    function refreshReportingFrameOverlays() {
+        // Invalidate pending loads before they can paint another frame's data.
+        ++historicalRadarRequestId;
+        ++customSkyAlertLoadGeneration;
+        ++mapReportsRequestSeq;
+        ++allOfficialAlertRenderGeneration;
+        [alertPolygonLayer, customSkyAlertLayer, lsrLayer, userReportLayer].forEach(function(layer) {
+            if (layer) layer.clearLayers();
+        });
+        ['nws', 'environment-canada', 'custom-skymonitor', 'iem-lsr', 'skymonitor-reports']
+            .forEach(removeReportingPopupEntries);
+        clearAllOfficialAlertMapData();
+        liveNwsWarningSignatureDrawn = null;
+        loadReportingMapData().catch(function(error) {
+            console.warn('[SkyMonitor] Frame overlays failed:', error);
+        });
+    }
+
     let historicalRadarSliderTimer = null;
     let historicalRadarPlaybackTimer = null;
     let historicalRadarPlaying = false;
@@ -21044,8 +21095,7 @@
             { layer: alertPolygonLayer, visible: alertsVisible },
             {
                 layer: allOfficialAlertLayer,
-                visible: alertsVisible && allOfficialAlertsVisible &&
-                    !historicalRadarState.active
+                visible: alertsVisible && allOfficialAlertsVisible
             },
             { layer: lsrLayer, visible: lsrVisible },
             { layer: webcamLayer, visible: roadWebcamsShouldShow() },
@@ -24194,7 +24244,7 @@
         }
     }
 
-    function _allOfficialAlertIsCurrent(feature, country) {
+    function _allOfficialAlertIsCurrent(feature, country, frameTimestampMs) {
         const props = feature && feature.properties || {};
         const status = String(props.status || '').toLowerCase();
         if (/cancel|expire|test|exercise/.test(status)) return false;
@@ -24202,7 +24252,9 @@
         if (messageType === 'cancel') return false;
         const expires = allOfficialAlertExpiryValue(props, country);
         const expiresDate = parseReportDate(expires);
-        return !expiresDate || expiresDate.getTime() > Date.now();
+        const referenceMs = Number(frameTimestampMs) || reportingFrameTimestampMs() || Date.now();
+        return reportingAlertIssuedByFrame(props, referenceMs, country) &&
+            (!expiresDate || expiresDate.getTime() > referenceMs);
     }
 
     function _allOfficialAlertSortedCatalog(country, features, nwsTypes) {
@@ -24920,7 +24972,6 @@
 
     function shouldProcessOfficialAlertMapWork() {
         if (!allOfficialAlertsVisible || !alertsVisible ||
-            historicalRadarState.active ||
             document.visibilityState === 'hidden') return false;
         return document.documentElement.classList.contains('radar-route') ||
             !!document.getElementById('reporting-tab')?.classList.contains('active');
@@ -25608,7 +25659,7 @@
     async function renderAllOfficialAlertsOnMap() {
         if (!allOfficialAlertLayer || !window.L) return false;
         const renderGeneration = ++allOfficialAlertRenderGeneration;
-        if (!allOfficialAlertsVisible || !alertsVisible || historicalRadarState.active) {
+        if (!allOfficialAlertsVisible || !alertsVisible) {
             allOfficialAlertRenderPending = false;
             clearAllOfficialAlertMapData();
             syncReportingMapLayers();
@@ -25618,9 +25669,11 @@
             allOfficialAlertRenderPending = true;
             return false;
         }
+        const frameTimestampMs = reportingFrameTimestampMs();
         const coverageIndex = _allOfficialAlertExistingNwsCoverageIndex();
         const nextRenderSignature = JSON.stringify([
             allOfficialAlertDataRevision,
+            frameTimestampMs,
             allOfficialAlertCountryPrefs,
             allOfficialAlertTypePrefs,
             allOfficialAlertColorPrefs,
@@ -25640,10 +25693,11 @@
             if (!allOfficialAlertCountryEnabled(country)) continue;
             const sourceFeatures = allOfficialAlertFeatures[country] || [];
             const countryFeatures = country === 'CA'
-                ? _groupEnvironmentCanadaAlertFeatures(sourceFeatures)
+                ? _groupEnvironmentCanadaAlertFeatures(sourceFeatures, frameTimestampMs)
                 : sourceFeatures;
             for (let index = 0; index < countryFeatures.length; index++) {
-                if (renderGeneration !== allOfficialAlertRenderGeneration) return false;
+                if (renderGeneration !== allOfficialAlertRenderGeneration ||
+                    !reportingFrameMatches(frameTimestampMs)) return false;
                 if (!shouldProcessOfficialAlertMapWork()) {
                     allOfficialAlertRenderPending = true;
                     return false;
@@ -25652,13 +25706,14 @@
                 scannedCount++;
                 if (officialAlertMapSliceExpired()) {
                     await yieldOfficialAlertMapWork();
-                    if (renderGeneration !== allOfficialAlertRenderGeneration) return false;
+                    if (renderGeneration !== allOfficialAlertRenderGeneration ||
+                    !reportingFrameMatches(frameTimestampMs)) return false;
                     if (!shouldProcessOfficialAlertMapWork()) {
                         allOfficialAlertRenderPending = true;
                         return false;
                     }
                 }
-                if (!_allOfficialAlertIsCurrent(feature, country)) continue;
+                if (!_allOfficialAlertIsCurrent(feature, country, frameTimestampMs)) continue;
                 const eventName = allOfficialAlertTitle(feature, country);
                 if (!eventName || allOfficialAlertEventIsExcluded(eventName, country) ||
                     !allOfficialAlertPreference(
@@ -25699,14 +25754,16 @@
         await prepareDissolvedAlertGeometries(renderCandidates.map(function(candidate) {
             return candidate.sourceGeometry;
         }));
-        if (renderGeneration !== allOfficialAlertRenderGeneration) return false;
+        if (renderGeneration !== allOfficialAlertRenderGeneration ||
+                    !reportingFrameMatches(frameTimestampMs)) return false;
         if (!shouldProcessOfficialAlertMapWork()) {
             allOfficialAlertRenderPending = true;
             return false;
         }
         let processedCount = 0;
         for (let candidateIndex = 0; candidateIndex < renderCandidates.length; candidateIndex++) {
-                if (renderGeneration !== allOfficialAlertRenderGeneration) return false;
+                if (renderGeneration !== allOfficialAlertRenderGeneration ||
+                    !reportingFrameMatches(frameTimestampMs)) return false;
                 if (!shouldProcessOfficialAlertMapWork()) {
                     allOfficialAlertRenderPending = true;
                     return false;
@@ -26161,7 +26218,8 @@
                 'cancelledAt', 'cancelled_at', 'canceledAt', 'canceled_at',
                 'supersededAt', 'superseded_at', 'closedAt', 'closed_at',
                 'endedAt', 'ended_at', 'inactiveAt', 'inactive_at'
-            ], '');
+            ], '') || (['cancelled', 'canceled'].includes(status)
+                ? customSkyAlertValue(props, ['updated_at', 'updatedAt'], '') : '');
             const closedDate = parseReportDate(closedAt);
             if (closedDate && closedDate.getTime() <= timestampMs) return false;
         }
@@ -26176,6 +26234,9 @@
             'expires', 'expiresAt', 'expires_at', 'expiration',
             'expirationTime', 'expiration_time', 'ends', 'endTime'
         ], '');
+        const issuedDate = parseReportDate(customSkyAlertValue(props,
+            ['issued_at', 'issuedAt', 'issued', 'sent', 'created_at'], ''));
+        if (issuedDate && issuedDate.getTime() > timestampMs) return false;
         const onsetDate = parseReportDate(onset);
         const expiresDate = parseReportDate(expires);
         // Do not carry a currently-live record into history when it has no
@@ -26274,13 +26335,13 @@
     function customSkyAlertRevisionTime(feature) {
         const props = feature && feature.properties || {};
         const info = reportingAlertTimeInfo(props);
-        const value = info && info.value
+        const value = customSkyAlertValue(props, ['issued_at', 'issuedAt', 'issued'], '') || (info && info.value
             ? info.value
             : customSkyAlertValue(props, [
                 'updated', 'updatedAt', 'updated_at',
                 'modified', 'modifiedAt', 'modified_at',
                 'onset', 'effective', 'issued', 'issuedAt', 'issued_at'
-            ], '');
+            ], ''));
         const parsed = parseReportDate(value);
         const revision = Number(customSkyAlertValue(props, [
             'revision_number', 'revisionNumber', 'revision'
@@ -27325,9 +27386,8 @@
     async function loadCustomSkyAlerts() {
         if (!customSkyAlertLayer || !window.L) return;
         const loadGeneration = ++customSkyAlertLoadGeneration;
-        const historicalTimestampMs = historicalRadarState.active
-            ? historicalRadarState.timestampMs
-            : 0;
+        const frameTimestampMs = reportingFrameTimestampMs();
+        const historicalTimestampMs = reportingFrameIsPast() ? frameTimestampMs : 0;
         const historicalArchiveProbe = historicalRadarPending && !historicalTimestampMs;
         if (!customSkyAlertsVisible) {
             customSkyAlertLayer.clearLayers();
@@ -27341,10 +27401,15 @@
         }
         setCustomSkyAlertsStatus('Loading custom alerts\u2026', '#718496');
         try {
+            const bucketStartMs = Math.floor(historicalTimestampMs / HISTORICAL_DATA_CACHE_BUCKET_MS) *
+                HISTORICAL_DATA_CACHE_BUCKET_MS;
+            const historyUrl = CUSTOM_SKY_ALERTS_WORKER_URL + '/history?start=' +
+                encodeURIComponent(_historicalRadarIso(bucketStartMs)) + '&end=' +
+                encodeURIComponent(_historicalRadarIso(bucketStartMs + HISTORICAL_DATA_CACHE_BUCKET_MS));
             const payload = historicalTimestampMs
                 ? await _fetchHistoricalRadarJson(
-                    'custom-alerts:active',
-                    CUSTOM_SKY_ALERTS_WORKER_URL,
+                    'custom-alerts:history:' + bucketStartMs,
+                    historyUrl,
                     { headers: { 'Accept': 'application/geo+json, application/json' } }
                 )
                 : await fetch(CUSTOM_SKY_ALERTS_WORKER_URL, {
@@ -27464,7 +27529,8 @@
             // Fetch and filter off to the side, then replace the visible
             // layer in one commit. This prevents a slow archive request from
             // blanking the polygon while an older popup remains on screen.
-            if (loadGeneration !== customSkyAlertLoadGeneration) return;
+            if (loadGeneration !== customSkyAlertLoadGeneration ||
+                !reportingFrameMatches(frameTimestampMs)) return;
             // The shared popup is map-owned, not polygon-owned, so replacing
             // alert layers leaves its open content and scroll position intact.
             customSkyAlertLayer.clearLayers();
@@ -27520,8 +27586,8 @@
                  // onto the map. In an active historical mode, use the
                  // selected radar frame as the custom-alert clock.
                   if (historicalArchiveProbe && !isDeepLinked) return;
-                 if (historicalTimestampMs &&
-                     !isCustomAlertActiveAt(props, historicalTimestampMs)) return;
+                 if (frameTimestampMs &&
+                     !isCustomAlertActiveAt(props, frameTimestampMs)) return;
                 // The public feed should be active-only. The sole exception is
                 // the explicitly requested deep-link archive on first load.
                 // A manual refresh deliberately removes that exception so an
@@ -27618,6 +27684,8 @@
                  activateHistoricalRadarForAlert(historicalDeepLinkFeature);
              }
         } catch (e) {
+            if (loadGeneration !== customSkyAlertLoadGeneration ||
+                !reportingFrameMatches(frameTimestampMs)) return;
             setCustomSkyAlertsStatus(getSiteErrorText('ALERT-502-UPSTREAM'), '#ffb74d');
         }
     }
@@ -28020,6 +28088,7 @@
         liveRadarState.index = safeIndex;
         liveRadarState.timestampMs = liveRadarState.frames[safeIndex];
         _renderLiveRadarControls();
+        refreshReportingFrameOverlays();
         if (liveRadarState.source === 'single') {
             if (reportingRadarLayerMode !== 'single' || !reportingRadarLayer ||
                 typeof reportingRadarLayer.setParams !== 'function') return;
@@ -28476,6 +28545,7 @@
                  frames: frames, pastCount: frames.length, currentIndex: currentIndex,
                  index: index, timestampMs: productChanged && previousTimestamp ? previousTimestamp : (frames[index] || 0) };
              liveRadarInitialLoadComplete = frames.length > 0;
+             refreshReportingFrameOverlays();
          }
 
          function loadSingleSiteRadarProducts(site) {
@@ -29517,7 +29587,10 @@
         if (existing) {
             existing.lastUsed = now;
             if (existing.promise) return existing.promise;
-            return Promise.resolve(existing.value);
+            // Near-live history can gain revisions, cancellations and reports.
+            // Reuse it during playback, but refresh completed answers each minute.
+            if (now - existing.fetchedAt < 60000) return Promise.resolve(existing.value);
+            historicalRadarFetchCache.delete(cacheKey);
         }
 
         const request = fetch(url, options || {})
@@ -29531,6 +29604,7 @@
                     entry.value = value;
                     entry.promise = null;
                     entry.lastUsed = Date.now();
+                    entry.fetchedAt = entry.lastUsed;
                     _historicalRadarCachePrune();
                 }
                 return value;
@@ -30072,7 +30146,7 @@
         // The selected frame is the clock for every map overlay. This call is
         // intentionally routed through the normal load gate; that gate never
         // falls back to a live feed while historical mode is active.
-        loadReportingMapData();
+        refreshReportingFrameOverlays();
     }
 
     function onHistoricalRadarSliderInput(value) {
@@ -31532,16 +31606,14 @@
     function _historicalAlertIsActiveAt(props, timestampMs) {
         if (!props || !isFinite(Number(timestampMs))) return false;
         const status = String(props.status || '').trim().toUpperCase();
-        if (status === 'CAN' || status === 'EXP' || status.includes('CANCEL') ||
-            status.includes('EXPIRE')) return false;
+        if (status === 'CAN' || status === 'UPG' || status.includes('CANCEL')) return false;
         const revisionIssued = parseReportDate(props.issue || props.sent || props.effective);
         if (revisionIssued && revisionIssued.getTime() > timestampMs) return false;
         const start = parseReportDate(
             props.polygon_begin || props.issue || props.effective || props.sent
         );
         const end = parseReportDate(
-            props.expire || props.expire_utc || props.expires || props.ends ||
-            props.polygon_end
+            props.polygon_end || props.ends || props.expire || props.expire_utc || props.expires
         );
         return !!start && start.getTime() <= timestampMs &&
             (!end || end.getTime() > timestampMs);
@@ -31662,10 +31734,7 @@
         const baseCacheKey = productId || [
             props.year, props.wfo, props.phenomena, props.significance, props.eventid
         ].join('|');
-        const frameTimestamp = historicalRadarState.active &&
-            isFinite(Number(historicalRadarState.timestampMs))
-            ? Number(historicalRadarState.timestampMs)
-            : 0;
+        const frameTimestamp = reportingFrameIsPast() ? reportingFrameTimestampMs() : 0;
         const cacheKey = baseCacheKey + (frameTimestamp
             ? '|frame:' + frameTimestamp
             : '|live:' + Math.floor(Date.now() / 60000));
@@ -31742,9 +31811,9 @@
                     return (bTime ? bTime.getTime() : 0) -
                         (aTime ? aTime.getTime() : 0);
                 });
-                const matchingProduct = eligibleProducts[0] || products.find(function(item) {
+                const matchingProduct = eligibleProducts[0] || (!frameTimestamp && products.find(function(item) {
                     return productId && String(item.product_id || '') === productId;
-                }) || products[0];
+                })) || (!frameTimestamp && products[0]);
                 if (!matchingProduct) return fallback;
 
                 historicalNwsAlertTextCache[cacheKey] = matchingProduct.text;
@@ -32051,7 +32120,7 @@
                 cache: 'no-store',
                 headers: { 'Accept': 'application/geo+json, application/json' }
             });
-            if (requestId !== historicalRadarRequestId || !historicalRadarState.active) return;
+            if (requestId !== historicalRadarRequestId || !reportingFrameMatches(timestampMs)) return;
 
             const supportedPhenomena = new Set([
                 'TO', 'SV', 'FF', 'MA', 'SQ', 'EW', 'DS'
@@ -32176,7 +32245,7 @@
     function registerIemSpsPolygons(features, L_ref, historicalTimestampMs) {
         const isHistorical = historicalTimestampMs != null &&
             isFinite(Number(historicalTimestampMs));
-        const referenceMs = isHistorical ? Number(historicalTimestampMs) : Date.now();
+        const referenceMs = isHistorical ? Number(historicalTimestampMs) : (reportingFrameTimestampMs() || Date.now());
         const seen = {};
         (features || []).forEach(function(feature) {
             if (!feature || !feature.geometry ||
@@ -32248,7 +32317,7 @@
                 }
             );
             if (requestId !== historicalRadarRequestId ||
-                !historicalRadarState.active) return;
+                !reportingFrameMatches(timestampMs)) return;
             registerIemSpsPolygons(data.features, L_ref, timestampMs);
         } catch (error) {
             if (requestId === historicalRadarRequestId) {
@@ -32257,28 +32326,110 @@
         }
     }
 
+    function drawFrameCanadaAlerts(canadaFeatures, L_ref, frameTimestampMs) {
+                    var seenCanadaAlerts = {};
+                    _groupEnvironmentCanadaAlertFeatures(canadaFeatures, frameTimestampMs).forEach(function(feature, index) {
+                        if (!feature || !feature.geometry) return;
+                        var shortFusedStyle = _environmentCanadaShortFusedStyle(feature);
+                        if (!shortFusedStyle) return;
+                        var normalized = _normalizeEnvironmentCanadaAlert(feature, index);
+                        var expiresMs = Date.parse(normalized.expires || '');
+                        if (expiresMs && expiresMs <= (frameTimestampMs || Date.now())) return;
+                        var key = normalized.id || [normalized.title, normalized.areaDesc, normalized.expires].join('|');
+                        if (seenCanadaAlerts[key]) return;
+                        seenCanadaAlerts[key] = true;
+                        var color = _allOfficialAlertColor(
+                            feature, normalized.title, 'CA'
+                        );
+                        var popupCopy = _environmentCanadaPopupCopy(normalized.description);
+                        var statusText = String(feature.properties && feature.properties.status_en || '').toLowerCase();
+                        var issuedLabel = statusText.indexOf('update') !== -1 ? 'Updated' : 'Issued';
+                        var startDate = parseReportDate(normalized.onset);
+                        var startsIn = startDate && startDate.getTime() > (frameTimestampMs || Date.now())
+                            ? formatReportingMinutesUntilAt(startDate, frameTimestampMs || Date.now())
+                            : '';
+                        var polygon = L_ref.geoJSON(dissolveAlertGeometry(feature.geometry), {
+                            style: {
+                                color: color,
+                                weight: reportingAlertBoundaryWeight(normalized.title),
+                                opacity: 0.95,
+                                fillColor: color,
+                                fillOpacity: 0.2
+                            }
+                        });
+                         registerReportingPopup(polygon, {
+                            source: 'environment-canada',
+                            alertProperties: Object.assign({}, feature.properties, {
+                                onset: normalized.onset, expires: normalized.expires
+                            }),
+                            expires: normalized.expires,
+                            allOfficialAlertCountry: 'CA',
+                            allOfficialAlertEventName: normalized.title,
+                            isPolygon: true,
+                            color: color,
+                             popupKey: normalized.id || [
+                                 normalized.title,
+                                 normalized.areaDesc,
+                                 normalized.issuedAt,
+                                 normalized.expires
+                             ].join('|'),
+                            title: escapeHtml(normalized.title),
+                            meta: 'EC' +
+                                (startsIn ? ' \u00B7 Starts in ' +
+                                    escapeHtml(startsIn) : '') +
+                                (normalized.expires ? ' \u00B7 ' +
+                                    escapeHtml(formatReportingExpiry(normalized.expires)) : ''),
+                            detail: reportingPopupDetailRows([
+                                [issuedLabel, normalized.issuedAt ? formatReportingDateTimeNoSeconds(normalized.issuedAt) : ''],
+                                [issuedLabel + ' by', 'Environment Canada'],
+                                ['Area', normalized.areaDesc],
+                                ['Starts at', startsIn ? formatReportingDateTimeNoSeconds(startDate) : ''],
+                                ['Valid through', normalized.expires ? formatReportingDateTimeNoSeconds(normalized.expires) : ''],
+                                ['Alert text', popupCopy.alertText],
+                                ['Instructions', popupCopy.instructions]
+                            ])
+                        });
+                        polygon.addTo(alertPolygonLayer);
+                    });
+    }
+
+    async function loadFrameCanadaAlerts(timestampMs, L_ref, requestId) {
+        if (!allOfficialAlertCountryEnabled('CA')) return;
+        try {
+            const data = await _fetchHistoricalRadarJson('frame-canada-alerts',
+                ENVIRONMENT_CANADA_ALERTS_URL + '?f=json&lang=en-CA&limit=200&bbox=-141,41,-52,84',
+                { headers: { 'Accept': 'application/geo+json, application/json' } });
+            if (requestId !== historicalRadarRequestId || !reportingFrameMatches(timestampMs)) return;
+            drawFrameCanadaAlerts(data.features || [], L_ref, timestampMs);
+        } catch (error) {
+            console.warn('[SkyMonitor] Frame Canadian alerts failed:', error);
+        }
+    }
+
     async function loadHistoricalReportingMapData(timestampMs) {
-        if (!reportingMap || !window.L || !historicalRadarState.active) return;
+        if (!reportingMap || !window.L || !reportingFrameMatches(timestampMs)) return;
         clearAllOfficialAlertMapData();
         const requestId = ++historicalRadarRequestId;
         const loadToken = historicalRadarLoadToken;
         const L_ref = window.L;
-        historicalRadarState.timestampMs = timestampMs;
+        if (historicalRadarState.active) historicalRadarState.timestampMs = timestampMs;
         await Promise.all([
             loadHistoricalNwsAlerts(timestampMs, L_ref, requestId),
             loadHistoricalSpsAlerts(timestampMs, L_ref, requestId)
         ]);
-        if (requestId !== historicalRadarRequestId || !historicalRadarState.active) return;
+        if (requestId !== historicalRadarRequestId || !reportingFrameMatches(timestampMs)) return;
         _markHistoricalRadarLoadingPart('alerts', loadToken);
-        // Custom alerts are filtered against the selected frame below. The
-        // endpoint may return today's active set, but none of it is painted
-        // unless its own validity interval contains this timestamp.
+        // Custom-alert history contains every overlapping revision. Only the
+        // revision valid at the selected frame is painted.
         await loadCustomSkyAlerts();
-        if (requestId !== historicalRadarRequestId || !historicalRadarState.active) return;
+        if (requestId !== historicalRadarRequestId || !reportingFrameMatches(timestampMs)) return;
         _markHistoricalRadarLoadingPart('custom', loadToken);
         await loadMapReports(timestampMs, loadToken);
-        if (requestId !== historicalRadarRequestId || !historicalRadarState.active) return;
+        if (requestId !== historicalRadarRequestId || !reportingFrameMatches(timestampMs)) return;
         _markHistoricalRadarLoadingPart('reports', loadToken);
+        await loadFrameCanadaAlerts(timestampMs, L_ref, requestId);
+        if (!reportingFrameMatches(timestampMs)) return;
+        if (allOfficialAlertsVisible) await loadAllOfficialAlertsForMap();
         syncReportingMapLayers();
         ensureReportPinMarker();
         _finishHistoricalRadarLoading(loadToken);
@@ -32340,7 +32491,8 @@
                         const ph = (f.properties.phenomena || '').toUpperCase();
                         const sig = (f.properties.significance || '').toUpperCase();
                         if (sig !== 'W') return; // warnings only
-                        if (isInactiveNwsAlertProperties(f.properties)) return;
+                        if (isInactiveNwsAlertProperties(f.properties, reportingFrameTimestampMs() || Date.now()) ||
+                            !reportingAlertIssuedByFrame(f.properties, reportingFrameTimestampMs() || Date.now(), 'US')) return;
                         if (!supportedShortFusedPhenomena.has(ph)) return;
                         // Explicitly exclude Marine Weather Statements — only allow Special Marine Warnings (MA.W)
                         if ((f.properties.type || '').toLowerCase().includes('statement')) return;
@@ -32407,10 +32559,11 @@
             return !reportingMap || !window.L || !alertPolygonLayer ||
                 !window._radarRefreshTimer || document.hidden || !alertsVisible ||
                 reportingDataLoadInFlight || historicalRadarState.active ||
-                historicalRadarPending;
+                historicalRadarPending || reportingFrameIsPast();
         };
         if (liveNwsWarningRefreshInFlight || blocked()) return;
         liveNwsWarningRefreshInFlight = true;
+        const frameTimestampMs = reportingFrameTimestampMs();
         try {
             const results = await Promise.all([
                 fetch('https://mesonet.agron.iastate.edu/geojson/sbw.geojson', { cache: 'no-store' })
@@ -32418,10 +32571,10 @@
                     .catch(function() { return null; }),
                 fetchNwsApiLiveWarningPolygons()
             ]);
-            if (blocked()) return;
+            if (blocked() || !reportingFrameMatches(frameTimestampMs)) return;
             const features = combineLiveNwsWarningFeatures(results[0], results[1]);
             if (!features) return;
-            const signature = liveNwsWarningSignature(features);
+            const signature = frameTimestampMs + ':' + liveNwsWarningSignature(features);
             if (signature === liveNwsWarningSignatureDrawn) return;
             const isLiveWarningEntry = function(entry) {
                 return entry.source === 'nws' && !entry.isAllOfficialAlert &&
@@ -32452,8 +32605,8 @@
     // unclickable is left on the map between refreshes.
     function sweepEndedReportingAlertPolygons() {
         if (!reportingMap || !window._radarRefreshTimer || reportingDataLoadInFlight ||
-            historicalRadarState.active || historicalRadarPending) return;
-        const nowMs = Date.now();
+            historicalRadarState.active || historicalRadarPending || reportingFrameIsPast()) return;
+        const nowMs = reportingFrameTimestampMs() || Date.now();
         const ended = reportingPopupEntries.filter(function(entry) {
             if (!entry || !entry.layer || entry.archived) return false;
             if (entry.source !== 'nws' && entry.source !== 'environment-canada') return false;
@@ -32503,6 +32656,7 @@
     async function loadReportingMapDataNow() {
         if (!reportingMap || !window.L) return;
         const L_ref = window.L;
+        const frameTimestampMs = reportingFrameTimestampMs();
 
         // Archived custom-alert deep links need one archive probe before any
         // live overlay is allowed to render. If the link resolves to an
@@ -32522,10 +32676,8 @@
             if (wasPending) await loadCustomSkyAlerts();
         }
 
-        if (historicalRadarState.active) {
-            await loadHistoricalReportingMapData(
-                historicalRadarState.timestampMs || historicalRadarState.frames[historicalRadarState.index]
-            );
+        if (reportingFrameIsPast()) {
+            await loadHistoricalReportingMapData(reportingFrameTimestampMs());
             return;
         }
 
@@ -32580,6 +32732,7 @@
                 // combined with IEM so a warning missing from either still shows.
                 fetchNwsApiLiveWarningPolygons()
             ]);
+            if (!reportingFrameMatches(frameTimestampMs)) return;
             const liveWarningFeatures = combineLiveNwsWarningFeatures(
                 prefetchedAlertFeeds[1].ok ? prefetchedAlertFeeds[1].json() : null,
                 prefetchedAlertFeeds[3]
@@ -32612,70 +32765,7 @@
                     var canadaPayload = canadaRes.json();
                     var canadaFeatures = Array.isArray(canadaPayload.features)
                         ? canadaPayload.features : [];
-                    var seenCanadaAlerts = {};
-                    _groupEnvironmentCanadaAlertFeatures(canadaFeatures).forEach(function(feature, index) {
-                        if (!feature || !feature.geometry) return;
-                        var shortFusedStyle = _environmentCanadaShortFusedStyle(feature);
-                        if (!shortFusedStyle) return;
-                        var normalized = _normalizeEnvironmentCanadaAlert(feature, index);
-                        var expiresMs = Date.parse(normalized.expires || '');
-                        if (expiresMs && expiresMs <= Date.now()) return;
-                        var key = normalized.id || [normalized.title, normalized.areaDesc, normalized.expires].join('|');
-                        if (seenCanadaAlerts[key]) return;
-                        seenCanadaAlerts[key] = true;
-                        var color = _allOfficialAlertColor(
-                            feature, normalized.title, 'CA'
-                        );
-                        var popupCopy = _environmentCanadaPopupCopy(normalized.description);
-                        var statusText = String(feature.properties && feature.properties.status_en || '').toLowerCase();
-                        var issuedLabel = statusText.indexOf('update') !== -1 ? 'Updated' : 'Issued';
-                        var startDate = parseReportDate(normalized.onset);
-                        var startsIn = startDate && startDate.getTime() > Date.now()
-                            ? formatReportingMinutesUntilAt(startDate, Date.now())
-                            : '';
-                        var polygon = L_ref.geoJSON(dissolveAlertGeometry(feature.geometry), {
-                            style: {
-                                color: color,
-                                weight: reportingAlertBoundaryWeight(normalized.title),
-                                opacity: 0.95,
-                                fillColor: color,
-                                fillOpacity: 0.2
-                            }
-                        });
-                         registerReportingPopup(polygon, {
-                            source: 'environment-canada',
-                            alertProperties: Object.assign({}, feature.properties, {
-                                onset: normalized.onset, expires: normalized.expires
-                            }),
-                            expires: normalized.expires,
-                            allOfficialAlertCountry: 'CA',
-                            allOfficialAlertEventName: normalized.title,
-                            isPolygon: true,
-                            color: color,
-                             popupKey: normalized.id || [
-                                 normalized.title,
-                                 normalized.areaDesc,
-                                 normalized.issuedAt,
-                                 normalized.expires
-                             ].join('|'),
-                            title: escapeHtml(normalized.title),
-                            meta: 'EC' +
-                                (startsIn ? ' \u00B7 Starts in ' +
-                                    escapeHtml(startsIn) : '') +
-                                (normalized.expires ? ' \u00B7 ' +
-                                    escapeHtml(formatReportingExpiry(normalized.expires)) : ''),
-                            detail: reportingPopupDetailRows([
-                                [issuedLabel, normalized.issuedAt ? formatReportingDateTimeNoSeconds(normalized.issuedAt) : ''],
-                                [issuedLabel + ' by', 'Environment Canada'],
-                                ['Area', normalized.areaDesc],
-                                ['Starts at', startsIn ? formatReportingDateTimeNoSeconds(startDate) : ''],
-                                ['Valid through', normalized.expires ? formatReportingDateTimeNoSeconds(normalized.expires) : ''],
-                                ['Alert text', popupCopy.alertText],
-                                ['Instructions', popupCopy.instructions]
-                            ])
-                        });
-                        polygon.addTo(alertPolygonLayer);
-                    });
+                    drawFrameCanadaAlerts(canadaFeatures, L_ref, frameTimestampMs);
                 }
             } catch (e) {
                 console.warn('[SkyMonitor] Environment Canada map alerts failed:', e);
@@ -33686,14 +33776,15 @@
         const L_ref = window.L;
         if (!L_ref) return;
         const requestSeq = ++mapReportsRequestSeq;
-        const historicalTimestampMs = arguments.length ? Number(arguments[0]) : 0;
+        const frameTimestampMs = arguments.length ? Number(arguments[0]) : reportingFrameTimestampMs();
+        const historicalTimestampMs = frameTimestampMs < Date.now() ? frameTimestampMs : 0;
         const isHistorical = isFinite(historicalTimestampMs) && historicalTimestampMs > 0;
         const showOlder = !!document.getElementById('show-older-reports')?.checked;
         // Normal view: reports whose event happened in the last 6 hours.
         const REPORT_NORMAL_HOURS = 6;
         const lsrHours = showOlder ? 48 : REPORT_NORMAL_HOURS;
         const FRESH_MS = REPORT_NORMAL_HOURS * 3600 * 1000;
-        const now = isHistorical ? historicalTimestampMs : Date.now();
+        const now = frameTimestampMs || Date.now();
         const historicalBucketStartMs = isHistorical
             ? Math.floor(now / HISTORICAL_DATA_CACHE_BUCKET_MS) * HISTORICAL_DATA_CACHE_BUCKET_MS
             : 0;
@@ -33723,7 +33814,7 @@
                     { cache: 'no-store' }
                 )
                 : await fetchMapReportsJson(lsrUrl, 15000);
-            if (requestSeq !== mapReportsRequestSeq) return;
+            if (requestSeq !== mapReportsRequestSeq || !reportingFrameMatches(frameTimestampMs)) return;
             const lsrFeatureCount = lsrData && Array.isArray(lsrData.features)
                 ? lsrData.features.length : -1;
             // A failed live download, or one sudden empty answer while reports
@@ -33781,9 +33872,8 @@
                     if (!isFinite(lo) || !isFinite(la)) return;
                     const props = f.properties || {};
                     const reportDate = parseReportDate(props.valid);
-                    if (isHistorical && (!reportDate ||
-                        reportDate.getTime() > now ||
-                        reportDate.getTime() < now - lsrHours * 3600 * 1000)) return;
+                    if (!reportingReportIsInFrame(props.valid, now,
+                        lsrHours * 3600 * 1000, !!frameTimestampMs)) return;
                      const rawLsrType = String(props.typetext || props.type || '');
                      const lsrTypeLabel = normalizeIemLsrTypeLabel(rawLsrType);
                      const typeKey = rawLsrType.toLowerCase().replace(/[-_]+/g, ' ').replace(/\s+/g, ' ').trim();
@@ -33847,6 +33937,7 @@
                 });
             }
         } catch(e) {
+            if (requestSeq !== mapReportsRequestSeq || !reportingFrameMatches(frameTimestampMs)) return;
             console.warn('LSR fetch error:', e);
             // Never leave live reports on an archived frame.
             if (isHistorical) {
@@ -33864,7 +33955,7 @@
                     { cache: 'no-store' }
                 )
                 : await fetchMapReportsJson(REPORTS_WORKER_URL, 15000);
-            if (requestSeq !== mapReportsRequestSeq) return;
+            if (requestSeq !== mapReportsRequestSeq || !reportingFrameMatches(frameTimestampMs)) return;
             // A failed live download keeps the reports already on the map.
             if (!payload && !isHistorical) {
                 scheduleMapReportsRetry();
@@ -33880,8 +33971,7 @@
                     if (r.lat == null || r.lon == null) return;
                       const reportDate = parseReportDate(r.time);
                       const ageMs = reportDate ? now - reportDate.getTime() : NaN;
-                     if (isHistorical && reportDate && reportDate.getTime() > now) return;
-                    if (!isNaN(ageMs) && ageMs > maxAgeMs) return;
+                     if (!reportingReportIsInFrame(r.time, now, maxAgeMs, !!frameTimestampMs)) return;
                     const isOld = showOlder && ageMs > FRESH_MS;
                      const timeStr = formatReportTime(r.time);
                     const icon = L_ref.divIcon({
