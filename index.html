@@ -2018,16 +2018,48 @@
              color: #d4deec; font-size: 0.68em; font-weight: 600;
              display: flex; align-items: center; gap: 8px;
         }
-        .reporting-popup-radar-action {
-             display: none; align-items: center; justify-content: center;
-             width: 28px; height: 25px; margin-left: auto; flex: 0 0 28px;
-             border: 2px solid #1685ff; border-radius: 5px;
-             background: rgba(0,96,210,0.18); color: #e8f4ff;
-             font-size: 1.2em; line-height: 1; cursor: pointer;
-         }
-        .reporting-popup-radar-action:hover {
-             background: rgba(0,128,255,0.42); border-color: #7ec4ff;
-         }
+        .reporting-context-menu {
+            position: absolute; z-index: 1200; left: 0; top: 0;
+            min-width: 196px; max-width: calc(100% - 16px); box-sizing: border-box;
+            background: #14294b; color: #f4f7fb;
+            border: 1px solid rgba(255,255,255,0.12); border-radius: 12px;
+            box-shadow: 0 8px 24px rgba(0,0,0,0.45);
+            overflow: hidden; user-select: none; -webkit-user-select: none;
+            font-family: inherit; font-size: 13px; line-height: 1.2; cursor: default;
+        }
+        .reporting-context-sites {
+            display: flex; align-items: stretch; min-height: 38px;
+            border-bottom: 1px solid rgba(255,255,255,0.16);
+        }
+        .reporting-context-sites > * + * { border-left: 1px solid rgba(255,255,255,0.16); }
+        .reporting-context-site,
+        .reporting-context-coords {
+            display: flex; align-items: center; gap: 8px;
+            margin: 0; border: 0; background: transparent; color: #f4f7fb;
+            font: inherit; font-size: 1em; font-weight: 800; letter-spacing: 0.3px;
+            white-space: nowrap; cursor: pointer;
+        }
+        .reporting-context-site { flex: 1 1 0; justify-content: center; padding: 10px 12px; }
+        .reporting-context-site svg,
+        .reporting-context-coords svg { flex: 0 0 auto; color: var(--primary); }
+        .reporting-context-site.is-selected { color: var(--primary); }
+        .reporting-context-site:disabled { cursor: default; }
+        .reporting-context-site:not(:disabled):hover,
+        .reporting-context-site:not(:disabled):focus-visible,
+        .reporting-context-coords:hover,
+        .reporting-context-coords:focus-visible {
+            background: rgba(79,195,247,0.16); outline: none;
+        }
+        .reporting-context-note {
+            flex: 1 1 auto; padding: 10px 12px; text-align: center;
+            color: #c7d5e8; font-size: 0.72em; font-weight: 600;
+        }
+        .reporting-context-coords {
+            width: 100%; padding: 10px 12px; font-weight: 700;
+            font-variant-numeric: tabular-nums;
+        }
+        .reporting-context-coords.is-copied { color: var(--success); }
+        .reporting-context-coords.is-copied svg { color: var(--success); }
         .reporting-popup-shell.has-expanded-card .reporting-popup-footer {
             display: none;
         }
@@ -19466,7 +19498,7 @@
             + '</div></div>';
     }
 
-    function buildReportingPopup(entries, latlng, allowRadarAction) {
+    function buildReportingPopup(entries) {
         const count = entries.length;
         const isReportsPopup = entries.length > 0 && entries.every(function(entry) {
             return entry.source === 'iem-lsr' || entry.source === 'skymonitor-reports';
@@ -19500,86 +19532,224 @@
                 : nounParts.length === 2
                     ? nounParts[0] + ' and ' + nounParts[1]
                     : nounParts.slice(0, -1).join(', ') + ', and ' + nounParts[nounParts.length - 1];
-         const radarAction = latlng && allowRadarAction
-             ? '<button type="button" id="reporting-radar-action" class="reporting-popup-radar-action"'
-                 + ' title="Show nearest radar at this coordinate" aria-label="Show nearest radar at this coordinate"'
-                 + ' onclick="event.stopPropagation(); openRadarForReportingPopup(this);">&#128225;</button>'
-             : '';
         return '<div class="reporting-popup-shell">'
             + '<div class="reporting-popup-header">' + headerSummary + ' at this location</div>'
             + '<div class="reporting-popup-scroll">' + entries.map(buildReportingPopupCard).join('') + '</div>'
-             + '<div class="reporting-popup-footer"><span>Tap an item to read the full details</span>' + radarAction + '</div>'
+             + '<div class="reporting-popup-footer"><span>Tap an item to read the full details</span></div>'
             + '</div>';
     }
 
-    function _reportingCoordinateCouldBeUS(latlng) {
-        if (!latlng || !isFinite(Number(latlng.lat)) || !isFinite(Number(latlng.lng))) return false;
-        const la = Number(latlng.lat);
-        const lo = Number(latlng.lng);
-        const alaska = la >= 51.2 && la <= 71.6 && lo >= -170.5 && lo <= -129.5;
-        const hawaii = la >= 18.7 && la <= 22.4 && lo >= -160.5 && lo <= -154.5;
-        return alaska || hawaii ||
-            (la >= 24.3 && la <= 49.5 && lo >= -125 && lo <= -66.5);
+    // Right-click (or long-press) menu for the map: the two closest radar
+    // sites, nearest on the left, with the clicked coordinates underneath.
+    let reportingContextMenuEl = null;
+    let reportingContextMenuSeq = 0;
+    let reportingContextMenuTimer = null;
+    const REPORTING_CONTEXT_RADAR_ICON =
+        '<svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">' +
+        '<path d="M19.1 4.9a10 10 0 1 1-14.2 0"/><path d="M16.2 7.8a6 6 0 1 1-8.4 0"/>' +
+        '<circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none"/></svg>';
+    const REPORTING_CONTEXT_COORD_ICON =
+        '<svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">' +
+        '<circle cx="12" cy="12" r="6.5"/><circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none"/>' +
+        '<path d="M12 2v3.5M12 18.5V22M2 12h3.5M18.5 12H22"/></svg>';
+
+    function closeReportingMapContextMenu() {
+        reportingContextMenuSeq++;
+        if (reportingContextMenuTimer) {
+            clearTimeout(reportingContextMenuTimer);
+            reportingContextMenuTimer = null;
+        }
+        if (reportingContextMenuEl && reportingContextMenuEl.parentNode) {
+            reportingContextMenuEl.parentNode.removeChild(reportingContextMenuEl);
+        }
+        reportingContextMenuEl = null;
     }
 
-    function prepareReportingRadarAction(latlng) {
-        const button = document.getElementById('reporting-radar-action');
-        if (!button) return;
-        button.dataset.lat = Number(latlng.lat).toFixed(5);
-        button.dataset.lon = Number(latlng.lng).toFixed(5);
-        button.dataset.usVerified = '0';
-        button.style.display = 'none';
-        // Single-site radar is available in every data mode. The extra
-        // server check prevents the action from appearing over Canada, Mexico,
-        // or any other non-U.S. coordinate inside a broad map rectangle.
-        if (historicalRadarState.active ||
-            !isSingleSiteRadarAvailable() || !radarVisible || !radarSingleSiteEnabled ||
-            !_reportingCoordinateCouldBeUS(latlng)) return;
-        const url = 'https://api.weather.gov/points/' +
-            encodeURIComponent(Number(latlng.lat).toFixed(4)) + ',' +
-            encodeURIComponent(Number(latlng.lng).toFixed(4));
-        fetch(url, {
-            cache: 'no-store',
-            headers: { 'Accept': 'application/geo+json, application/json' }
-        }).then(function(response) {
-            if (!response.ok) return null;
-            return response.json();
-        }).then(function(payload) {
-            if (payload && payload.properties && button.isConnected) {
-                button.dataset.usVerified = '1';
-                syncReportingRadarActionVisibility();
-            }
-        }).catch(function() {});
+    function _reportingContextMenuPlace(menu, point) {
+        const container = reportingMap && reportingMap.getContainer();
+        if (!container || !menu) return;
+        const margin = 8;
+        const maxLeft = container.clientWidth - menu.offsetWidth - margin;
+        const maxTop = container.clientHeight - menu.offsetHeight - margin;
+        menu.style.left = Math.max(margin, Math.min(point.x + 2, maxLeft)) + 'px';
+        menu.style.top = Math.max(margin, Math.min(point.y + 2, maxTop)) + 'px';
     }
 
-    function syncReportingRadarActionVisibility() {
-        const button = document.getElementById('reporting-radar-action');
-        if (!button) return;
-        const enabled = !historicalRadarState.active &&
-            isSingleSiteRadarAvailable() && radarVisible && radarSingleSiteEnabled;
-        button.style.display = enabled && button.dataset.usVerified === '1'
-            ? 'inline-flex' : 'none';
+    function _reportingContextDistanceKm(site, location) {
+        const rad = Math.PI / 180;
+        const dLat = (Number(site.lat) - location.lat) * rad;
+        const dLon = (Number(site.lon) - location.lon) * rad;
+        const a = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+            Math.cos(location.lat * rad) * Math.cos(Number(site.lat) * rad) *
+            Math.sin(dLon / 2) * Math.sin(dLon / 2);
+        return 12742 * Math.asin(Math.min(1, Math.sqrt(a)));
     }
 
-    function openRadarForReportingPopup(button) {
-        if (!button || historicalRadarState.active ||
-            !isSingleSiteRadarAvailable() || !radarVisible || !radarSingleSiteEnabled ||
-            button.dataset.usVerified !== '1') return;
-        const la = parseFloat(button.dataset.lat);
-        const lo = parseFloat(button.dataset.lon);
-        if (!isFinite(la) || !isFinite(lo) ||
-            !_reportingCoordinateCouldBeUS({ lat: la, lng: lo })) return;
+    function _reportingContextCanSelectRadar() {
+        return !historicalRadarState.active && isSingleSiteRadarAvailable() &&
+            radarVisible && radarSingleSiteEnabled;
+    }
 
-        singleSiteRadarTargetLocation = { lat: la, lon: lo };
+    function _reportingContextSelectRadar(site) {
+        if (!site || !_reportingContextCanSelectRadar()) return;
+        const siteId = String(site.id || '').toUpperCase();
+        const sameId = function(item) {
+            return String(item && item.id || '').toUpperCase() === siteId;
+        };
+        // selectSingleSiteRadar only accepts sites that are on the map, and
+        // the zoomed-out view shows a reduced set, so add this one if needed.
+        if (!singleSiteRadarAllSites.some(sameId)) singleSiteRadarAllSites.push(site);
+        if (!singleSiteRadarSites.some(sameId)) {
+            singleSiteRadarSites.push(singleSiteRadarAllSites.find(sameId) || site);
+        }
         singleSiteRadarRequestId++;
-        singleSiteRadarRequestKey = '';
-        singleSiteRadarLocationKey = '';
-        setSingleSiteRadarStatus('Finding nearest radar at clicked coordinate\u2026');
-        updateSingleSiteRadarControl();
-        if (reportingMap) reportingMap.closePopup();
-        if (reportingMap) setReportingRadarLayerForLocation();
+        selectSingleSiteRadar(siteId);
+        closeReportingMapContextMenu();
     }
-    window.openRadarForReportingPopup = openRadarForReportingPopup;
+
+    function _reportingContextCopy(text) {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+            return navigator.clipboard.writeText(text).catch(function() {
+                return _reportingContextCopyFallback(text);
+            });
+        }
+        return _reportingContextCopyFallback(text);
+    }
+
+    function _reportingContextCopyFallback(text) {
+        return new Promise(function(resolve, reject) {
+            const area = document.createElement('textarea');
+            area.value = text;
+            area.setAttribute('readonly', '');
+            area.style.cssText = 'position:fixed;top:0;left:0;opacity:0;pointer-events:none;';
+            document.body.appendChild(area);
+            area.select();
+            let ok = false;
+            try { ok = document.execCommand('copy'); } catch (error) { ok = false; }
+            document.body.removeChild(area);
+            if (ok) resolve(); else reject(new Error('Copy failed'));
+        });
+    }
+
+    function _reportingContextRenderSites(row, sites) {
+        row.replaceChildren();
+        if (!sites || !sites.length) {
+            const note = document.createElement('div');
+            note.className = 'reporting-context-note';
+            note.textContent = sites ? 'Radar sites unavailable' : 'Finding radar sites\u2026';
+            row.appendChild(note);
+            return;
+        }
+        const canSelect = _reportingContextCanSelectRadar();
+        const selectedId = String(reportingRadarSite && reportingRadarSite.id || '').toUpperCase();
+        sites.forEach(function(site) {
+            const displayId = _radarSiteDisplayId(site);
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.className = 'reporting-context-site' +
+                (canSelect && String(site.id || '').toUpperCase() === selectedId ? ' is-selected' : '');
+            button.innerHTML = REPORTING_CONTEXT_RADAR_ICON + '<span>' + escapeHtml(displayId) + '</span>';
+            button.title = displayId + (site.name ? ' \u00B7 ' + site.name : '');
+            if (canSelect) {
+                button.setAttribute('aria-label', 'Show ' + displayId + ' radar');
+                button.addEventListener('click', function() { _reportingContextSelectRadar(site); });
+            } else {
+                button.disabled = true;
+            }
+            row.appendChild(button);
+        });
+    }
+
+    function openReportingMapContextMenu(event) {
+        if (!event || !event.latlng || !reportingMap) return;
+        const originalEvent = event.originalEvent;
+        const target = originalEvent && originalEvent.target;
+        if (target && target.closest &&
+            target.closest('.leaflet-control, .leaflet-popup, .reporting-context-menu, input, textarea')) {
+            return;
+        }
+        if (originalEvent && originalEvent.preventDefault) originalEvent.preventDefault();
+        closeReportingMapContextMenu();
+
+        const latlng = typeof event.latlng.wrap === 'function' ? event.latlng.wrap() : event.latlng;
+        const location = { lat: Number(latlng.lat), lon: Number(latlng.lng) };
+        if (!isFinite(location.lat) || !isFinite(location.lon)) return;
+        const coordText = location.lat.toFixed(4) + ', ' + location.lon.toFixed(4);
+        const point = event.containerPoint ||
+            reportingMap.latLngToContainerPoint(event.latlng);
+
+        const menu = document.createElement('div');
+        menu.className = 'reporting-context-menu';
+        menu.setAttribute('role', 'menu');
+        const row = document.createElement('div');
+        row.className = 'reporting-context-sites';
+        const coords = document.createElement('button');
+        coords.type = 'button';
+        coords.className = 'reporting-context-coords';
+        coords.title = 'Copy coordinates';
+        coords.setAttribute('aria-label', 'Copy coordinates ' + coordText);
+        coords.innerHTML = REPORTING_CONTEXT_COORD_ICON + '<span></span>';
+        const coordLabel = coords.querySelector('span');
+        coordLabel.textContent = coordText;
+        coords.addEventListener('click', function() {
+            _reportingContextCopy(coordText).then(function() {
+                coords.classList.add('is-copied');
+                coordLabel.textContent = 'Copied ' + coordText;
+            }, function() {
+                coordLabel.textContent = 'Copy failed \u00B7 ' + coordText;
+            }).then(function() {
+                if (reportingContextMenuEl !== menu) return;
+                if (reportingContextMenuTimer) clearTimeout(reportingContextMenuTimer);
+                reportingContextMenuTimer = setTimeout(function() {
+                    if (reportingContextMenuEl === menu) closeReportingMapContextMenu();
+                }, 1100);
+            });
+        });
+        menu.appendChild(row);
+        menu.appendChild(coords);
+        _reportingContextRenderSites(row, null);
+
+        if (window.L && window.L.DomEvent) {
+            window.L.DomEvent.disableClickPropagation(menu);
+            window.L.DomEvent.disableScrollPropagation(menu);
+        }
+        menu.addEventListener('contextmenu', function(e) { e.preventDefault(); });
+        reportingMap.getContainer().appendChild(menu);
+        reportingContextMenuEl = menu;
+        _reportingContextMenuPlace(menu, point);
+
+        const seq = reportingContextMenuSeq;
+        _fetchNwsRadarStations().then(function(payload) {
+            return _nwsRadarSites(payload);
+        }).catch(function() {
+            return [];
+        }).then(function(sites) {
+            if (seq !== reportingContextMenuSeq || reportingContextMenuEl !== menu) return;
+            const nearest = sites.map(function(site) {
+                return { site: site, km: _reportingContextDistanceKm(site, location) };
+            }).sort(function(a, b) { return a.km - b.km; }).slice(0, 2)
+                .map(function(item) { return item.site; });
+            _reportingContextRenderSites(row, nearest);
+            _reportingContextMenuPlace(menu, point);
+        });
+    }
+
+    function installReportingMapContextMenu(map) {
+        map.on('contextmenu', openReportingMapContextMenu);
+        map.on('click movestart zoomstart popupopen', closeReportingMapContextMenu);
+        const closeIfOutside = function(e) {
+            if (reportingContextMenuEl && !reportingContextMenuEl.contains(e.target)) {
+                closeReportingMapContextMenu();
+            }
+        };
+        document.addEventListener('mousedown', closeIfOutside, true);
+        document.addEventListener('touchstart', closeIfOutside, { capture: true, passive: true });
+        document.addEventListener('keydown', function(e) {
+            if (e.key === 'Escape') closeReportingMapContextMenu();
+        });
+        window.addEventListener('blur', closeReportingMapContextMenu);
+        window.addEventListener('resize', closeReportingMapContextMenu);
+    }
 
     function toggleReportingPopupCard(id) {
         const card = document.getElementById(id);
@@ -19788,13 +19958,8 @@
             autoPanPadding: [48, 42],
             autoPanPaddingTopLeft: [54, 54],
             autoPanPaddingBottomRight: [14, 42]
-         }).setLatLng(latlng).setContent(buildReportingPopup(
-             nearby,
-             latlng,
-             !autoOpenEntry && !historicalRadarState.active
-         ));
+         }).setLatLng(latlng).setContent(buildReportingPopup(nearby));
         popup.openOn(reportingMap);
-         if (!autoOpenEntry) prepareReportingRadarAction(latlng);
          if (entryToAutoOpen) {
             setTimeout(function() {
                  var cardId = reportingPopupEntryIdFor(entryToAutoOpen);
@@ -19819,7 +19984,7 @@
             if (header && popupEntryCount !== nearby.length) {
                 popupEntryCount = nearby.length;
                 const summary = document.createElement('div');
-                summary.innerHTML = buildReportingPopup(nearby, null, false);
+                summary.innerHTML = buildReportingPopup(nearby);
                 header.textContent = summary.querySelector('.reporting-popup-header').textContent;
             }
             nearby.forEach(function(entry) {
@@ -21450,7 +21615,6 @@
              }
              if (cb) cb.checked = advanced && radarSingleSiteEnabled;
              syncSingleSiteRadarVisibility();
-             syncReportingRadarActionVisibility();
              if (!advanced && radarSingleSiteEnabled) {
                  radarSingleSiteEnabled = false;
                  singleSiteRadarTargetLocation = null;
@@ -21483,7 +21647,6 @@
              setSingleSiteRadarProductOptions([]);
              updateSingleSiteRadarControl();
              setSingleSiteRadarStatus(radarSingleSiteEnabled ? 'Finding nearest site\u2026' : '');
-             syncReportingRadarActionVisibility();
              setReportingRadarLayerForLocation();
              ensureReportPinMarker();
          }
@@ -30023,7 +30186,6 @@
         };
         historicalRadarPending = false;
         syncSingleSiteRadarVisibility();
-        syncReportingRadarActionVisibility();
         syncReportingMapLayers(); // takes road webcams off the map
         const title = document.getElementById('reporting-map-title');
         if (title) {
@@ -30233,7 +30395,6 @@
             timestampMs: windowInfo.frames[0]
         };
          syncSingleSiteRadarVisibility();
-         syncReportingRadarActionVisibility();
         historicalRadarPending = false;
         syncReportingMapLayers(); // takes road webcams off the map
         // An archived custom-alert deep link is still initially opened at
@@ -30308,7 +30469,6 @@
             window.SKYMONITOR_HISTORICAL_RADAR_PAGE = false;
         }
         syncSingleSiteRadarVisibility();
-        syncReportingRadarActionVisibility();
         syncReportingMapLayers(); // brings road webcams back if enabled
         _renderHistoricalRadarControls();
         const title = document.getElementById('reporting-map-title');
@@ -30439,7 +30599,6 @@
             }
         }
         updateSingleSiteRadarControl();
-        syncReportingRadarActionVisibility();
         if (radarVisible && reportingMap) setReportingRadarLayerForLocation();
         ensureReportPinMarker();
     }
@@ -31407,6 +31566,7 @@
         }
         syncReportingMapInteractionMode();
         reportingMap.on('click', openReportingAlertPopupFromMapClick);
+        installReportingMapContextMenu(reportingMap);
         reportingMap.on('mousemove', syncReportingAlertHoverCursor);
         reportingMap.on('mouseout', clearReportingAlertHoverCursor);
         const reportingBasemapPane = reportingMap.createPane('reporting-basemap');
@@ -35907,7 +36067,7 @@
         }, restoreState.options || {});
         var popup = L.popup(options)
             .setLatLng(latLng)
-            .setContent(buildReportingPopup(entries, latLng, false))
+            .setContent(buildReportingPopup(entries))
             .openOn(tropicalRouteMap);
         popup._skyMonitorReportingEntries = entries.slice();
         popup._skyMonitorSelectedPopupEntryId = selectedEntry
