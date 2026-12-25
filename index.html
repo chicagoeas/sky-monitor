@@ -10910,19 +10910,18 @@
                 encodeURIComponent(lat) + ',' + encodeURIComponent(lon);
             let data;
             try {
-                const response = await _weatherFetch(alertUrl, {
+                data = await _weatherFetchJSON(alertUrl, {
                     cache: 'no-store',
                     signal: requestSignal
                 }, 7000);
-                if (!response.ok) {
-                    throw new Error('NWS alerts ' + response.status);
-                }
-                data = await response.json();
+                if (_myAlertGen !== alertIntervalGen ||
+                    (requestSignal && requestSignal.aborted)) return false;
                 if (!data || !Array.isArray(data.features)) {
                     throw new Error('NWS alerts response missing features');
                 }
             } catch (alertError) {
-                if (requestSignal && requestSignal.aborted) throw alertError;
+                if (_myAlertGen !== alertIntervalGen ||
+                    (requestSignal && requestSignal.aborted)) return false;
                 console.warn('[SkyMonitor] Direct NWS alert request failed:', alertError);
                 return await _tryInternationalAlertFallback(stack, banner, checklist);
             }
@@ -24229,9 +24228,32 @@
             if (parentSignal && parentSignal.aborted) {
                 throw new Error('Official alert request cancelled');
             }
-            const response = await fetch(url, requestOptions);
-            const payload = response.ok ? await response.json() : null;
-            return { response: response, payload: payload };
+            for (let attempt = 0; attempt < 2; attempt++) {
+                if ((controller && controller.signal.aborted) ||
+                    (parentSignal && parentSignal.aborted)) {
+                    throw new Error('Official alert request cancelled');
+                }
+                let response;
+                try {
+                    response = await fetch(url, requestOptions);
+                } catch (error) {
+                    if (attempt || (controller && controller.signal.aborted) ||
+                        (parentSignal && parentSignal.aborted)) throw error;
+                    await new Promise(function(resolve) { setTimeout(resolve, 300); });
+                    continue;
+                }
+                if (!attempt && [502, 503, 504].indexOf(response.status) !== -1) {
+                    if (response.body) await response.body.cancel().catch(function() {});
+                    await new Promise(function(resolve) { setTimeout(resolve, 300); });
+                    if ((controller && controller.signal.aborted) ||
+                        (parentSignal && parentSignal.aborted)) {
+                        throw new Error('Official alert request cancelled');
+                    }
+                    continue;
+                }
+                const payload = response.ok ? await response.json() : null;
+                return { response: response, payload: payload };
+            }
         });
         const races = [
             request,
@@ -24382,11 +24404,12 @@
             throw new Error('NWS active alerts returned HTTP ' + response.status);
         }
         const payload = result.payload;
-        if (!Array.isArray(payload.features)) {
+        if (!payload || !Array.isArray(payload.features)) {
             throw new Error('NWS active alert feed returned no feature list');
         }
         return {
             features: filterActiveNwsAlertFeatures(payload.features),
+            stale: response.headers.get('X-SkyMonitor-Cache') === 'STALE',
             version: response.headers.get('X-SkyMonitor-Data-Version') || ''
         };
     }
@@ -24405,8 +24428,12 @@
             throw new Error('Environment Canada alerts returned HTTP ' + response.status);
         }
         const payload = result.payload;
+        if (!payload || !Array.isArray(payload.features)) {
+            throw new Error('Environment Canada feed returned no feature list');
+        }
         return {
-            features: Array.isArray(payload.features) ? payload.features : [],
+            stale: response.headers.get('X-SkyMonitor-Cache') === 'STALE',
+            features: payload.features,
             version: response.headers.get('X-SkyMonitor-Data-Version') || ''
         };
     }
@@ -24542,14 +24569,17 @@
         if (allOfficialAlertDataPromise) return allOfficialAlertDataPromise;
         const status = document.getElementById('all-alerts-catalog-status');
         if (status) status.textContent = 'Loading official alert types…';
+        ensureAllOfficialAlertCatalog(forceRefresh).catch(function(error) {
+            console.warn('[SkyMonitor] Alert type catalog preload failed:', error);
+        });
         allOfficialAlertDataPromise = Promise.allSettled([
             _fetchAllNwsAlertFeatures(),
-            _fetchAllCanadaAlertFeatures(),
-            ensureAllOfficialAlertCatalog(forceRefresh)
+            _fetchAllCanadaAlertFeatures()
         ]).then(function(results) {
             const errors = [];
             if (results[0].status === 'fulfilled') {
                 const latest = results[0].value || {};
+                if (latest.stale) errors.push('U.S. alerts using last successful feed');
                 const latestFeatures = Array.isArray(latest.features)
                     ? latest.features : [];
                 const latestVersion = String(latest.version || '');
@@ -24569,6 +24599,7 @@
             }
             if (results[1].status === 'fulfilled') {
                 const latest = results[1].value || {};
+                if (latest.stale) errors.push('Canadian alerts using last successful feed');
                 const latestFeatures = Array.isArray(latest.features)
                     ? latest.features : [];
                 const latestVersion = String(latest.version || '');
@@ -24582,8 +24613,7 @@
             } else {
                 errors.push('Canadian alerts unavailable');
             }
-            const nwsTypes = results[2].status === 'fulfilled'
-                ? allOfficialAlertTypes : [];
+            const nwsTypes = allOfficialAlertTypes || [];
             allOfficialAlertCatalogs.US = _allOfficialAlertSortedCatalog(
                 'US',
                 allOfficialAlertFeatures.US,
@@ -24889,11 +24919,13 @@
         const delay = ALL_OFFICIAL_ALERT_RETRY_DELAYS_MS[
             Math.min(allOfficialAlertRetryAttempt, ALL_OFFICIAL_ALERT_RETRY_DELAYS_MS.length - 1)
         ];
-        allOfficialAlertRetryAttempt++;
         allOfficialAlertRetryTimer = setTimeout(function() {
             allOfficialAlertRetryTimer = null;
             if (!allOfficialAlertsVisible || !alertsVisible) return;
             if (shouldProcessOfficialAlertMapWork()) {
+                allOfficialAlertRetryAttempt++;
+                // Retry means re-checking the feed, not reusing its fresh timer.
+                allOfficialAlertDataFetchedAt = 0;
                 loadAllOfficialAlertsForMap();
             } else {
                 allOfficialAlertRenderPending = true;
