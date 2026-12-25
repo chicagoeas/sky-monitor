@@ -28242,7 +28242,7 @@
     // and the viewport never enter its cache key. Browser work is drawing only.
     const singleSiteCellState = {site:'', key:'', generation:0, controller:null,
         pending:false, cache:new Map(), overlay:null, loadedSite:'', loadingShown:false,
-        retryKey:'', retryCount:0, retryTimer:null};
+        queue:[], retries:new Map(), retryTimer:null};
     // Dots and arrows are hidden when the map is zoomed out past this level.
     const SINGLE_SITE_CELL_MIN_ZOOM = 7;
     const SINGLE_SITE_CELL_LOADING_TEXT = 'Loading storm cells\u2026';
@@ -28262,24 +28262,6 @@
             // Leave any other radar message that replaced ours in place.
             if(el&&el.textContent===SINGLE_SITE_CELL_LOADING_TEXT)_setHistoricalRadarStatus('');
         }
-    }
-    // A failed load is tried again a few times on its own instead of waiting
-    // for the next radar frame, which can be minutes away.
-    function _singleSiteCellsFailed(key,reason) {
-        const state=singleSiteCellState;
-        state.key='';
-        const count=state.retryKey===key?state.retryCount:0;
-        if(state.retryTimer){clearTimeout(state.retryTimer);state.retryTimer=null;}
-        if(count>=3){
-            state.retryKey='';state.retryCount=0;
-            _drawSingleSiteCells({status:'unavailable',reason:reason});return;
-        }
-        state.retryKey=key;state.retryCount=count+1;
-        const generation=state.generation;
-        state.retryTimer=setTimeout(function(){
-            state.retryTimer=null;
-            if(generation===state.generation)_syncSingleSiteCells();
-        },3000*(count+1));
     }
     function _stormCellHeadingText(degrees) {
         const dirs=['N','NNE','NE','ENE','E','ESE','SE','SSE','S','SSW','SW','WSW','W','WNW','NW','NNW'];
@@ -28346,6 +28328,7 @@
         const state=singleSiteCellState;
         state.generation++; if(state.controller)state.controller.abort();
         state.controller=null;state.pending=false;state.key='';state.site=String(site||'').toLowerCase();
+        state.queue=[];state.runningKey='';state.retries.clear();
         if(state.retryTimer){clearTimeout(state.retryTimer);state.retryTimer=null;}
         if(state.overlay){state.overlay.clearLayers();if(reportingMap&&reportingMap.hasLayer(state.overlay))reportingMap.removeLayer(state.overlay);}
         _closeStormCellPopup();_setSingleSiteCellLoading(false);
@@ -28399,50 +28382,77 @@
         }else if(!reportingMap.hasLayer(state.overlay))state.overlay.addTo(reportingMap);
         _cellTrackingStatus();
     }
+    // One request at a time. Changing the displayed frame only reprioritizes
+    // waiting work; it never cancels a request or discards its successful result.
+    function _pumpSingleSiteCells() {
+        const state=singleSiteCellState;
+        if(state.pending||!_singleSiteCellsActive())return;
+        if(state.retryTimer){clearTimeout(state.retryTimer);state.retryTimer=null;}
+        const now=Date.now(),index=state.queue.findIndex(function(job){
+            const retry=state.retries.get(job.key);
+            return !retry||retry.at<=now;
+        });
+        if(index<0){
+            if(state.queue.length){
+                const next=Math.min.apply(null,state.queue.map(function(job){return state.retries.get(job.key).at;}));
+                state.retryTimer=setTimeout(_pumpSingleSiteCells,Math.max(1,next-now));
+            }
+            return;
+        }
+        const job=state.queue.splice(index,1)[0],site=state.site,generation=state.generation;
+        state.runningKey=job.key;
+        const controller=new AbortController();state.controller=controller;state.pending=true;
+        fetch(WEATHER_WORKER_URL+'/api/weather/radar/cells?site='+encodeURIComponent(site)+
+            '&time='+encodeURIComponent(new Date(job.timestamp).toISOString()),{signal:controller.signal,cache:'no-store'})
+        .then(function(response){if(!response.ok)throw new Error('Tracking service unavailable');return response.json();})
+        .then(function(payload){
+            if(generation!==state.generation)return;
+            if(payload.status!=='ok')throw new Error(payload.reason||'Tracking unavailable');
+            if(String(payload.site||'').toLowerCase()!==site||Date.parse(payload.timestamp)!==job.timestamp)
+                throw new Error('Tracking response does not match the requested scan');
+            state.cache.set(job.key,payload);state.retries.delete(job.key);
+            if(state.key===job.key)_drawSingleSiteCells(payload);
+        }).catch(function(error){
+            if(generation!==state.generation||error.name==='AbortError')return;
+            const previous=state.retries.get(job.key),count=(previous?previous.count:0)+1;
+            state.retries.set(job.key,{count:count,at:Date.now()+3000*count});
+            if(count<=3)state.queue.push(job);
+            else if(state.key===job.key)_drawSingleSiteCells({status:'unavailable',reason:error.message});
+        }).finally(function(){
+            if(generation!==state.generation)return;
+            state.pending=false;state.controller=null;
+            _pumpSingleSiteCells();
+        });
+    }
     function _syncSingleSiteCells() {
         if(!_singleSiteCellsActive()){_resetSingleSiteCells('');return;}
         const state=singleSiteCellState,site=String(reportingRadarSite.id||'').toLowerCase();
         if(state.site!==site)_resetSingleSiteCells(site);
-        const reflectivity=['sr_bref','bref_raw','bref1','brefl'].map(function(id){
-            return singleSiteRadarProducts.find(function(p){return p.id===id&&Array.isArray(p.frames)&&p.frames.length;});
-        }).find(Boolean);
         const displayed=liveRadarState.timestampMs;
-        const frames=reflectivity?reflectivity.frames.filter(function(t){return t<=displayed;}):[];
-        const timestamp=frames.length?frames[frames.length-1]:0;
+        const frames=Array.from(new Set(['sr_bref','bref_raw','bref1','brefl'].flatMap(function(id){
+            const product=singleSiteRadarProducts.find(function(p){return p.id===id;});
+            return product&&Array.isArray(product.frames)?product.frames:[];
+        }).filter(function(t){return Number.isFinite(t)&&t<=Date.now();}))).sort(function(a,b){return a-b;});
+        const past=frames.filter(function(t){return t<=displayed;});
+        const timestamp=past.length?past[past.length-1]:0;
         if(!timestamp||displayed-timestamp>15*60000){
-            _resetSingleSiteCells(site);_cellTrackingStatus('Tracking unavailable: no corresponding past reflectivity scan');return;
+            state.key='';if(state.overlay)state.overlay.clearLayers();
+            _setSingleSiteCellLoading(false);_cellTrackingStatus('Tracking unavailable: no corresponding past reflectivity scan');return;
         }
-        const key=site+':'+timestamp;
-        if(state.key===key)return; // Product switches keep both overlay and pending request.
-        if(state.controller)state.controller.abort();
-        const generation=++state.generation;state.key=key;state.pending=false;
-        if(state.retryTimer){clearTimeout(state.retryTimer);state.retryTimer=null;}
-        if(state.overlay)state.overlay.clearLayers(); // Never draw latest tracks over older frames.
+        const key=site+':'+timestamp,changed=state.key!==key;state.key=key;
+        if(changed&&state.overlay)state.overlay.clearLayers();
         const cached=state.cache.get(key);
-        if(cached){_drawSingleSiteCells(cached);return;}
-        const controller=new AbortController();state.controller=controller;state.pending=true;
-        _cellTrackingStatus('Checking reflectivity tracks…');
-        // Only the first load for a radar site shows the message, not every frame.
-        if(state.loadedSite!==site)_setSingleSiteCellLoading(true);
-        fetch(WEATHER_WORKER_URL+'/api/weather/radar/cells?site='+encodeURIComponent(site)+
-            '&time='+encodeURIComponent(new Date(timestamp).toISOString()),{signal:controller.signal,cache:'no-store'})
-        .then(function(response){if(!response.ok)throw new Error('Tracking service unavailable');return response.json();})
-        .then(function(payload){
-            if(generation!==state.generation||state.key!==key||!_singleSiteCellsActive()||
-                String(reportingRadarSite.id||'').toLowerCase()!==site)return;
-            if(payload.status==='ok'&&(String(payload.site||'').toLowerCase()!==site||Date.parse(payload.timestamp)!==timestamp))
-                throw new Error('Tracking response does not match the displayed scan');
-            // Failures are not pinned in the playback cache; later refresh can retry.
-            if(payload.status==='ok'){
-                state.cache.set(key,payload);
-                while(state.cache.size>64)state.cache.delete(state.cache.keys().next().value);
-                state.retryKey='';state.retryCount=0;
-            }else{_singleSiteCellsFailed(key,payload.reason);return;}
-            _drawSingleSiteCells(payload);
-        }).catch(function(error){
-            if(generation!==state.generation||error.name==='AbortError')return;
-            _singleSiteCellsFailed(key,error.message);
-        }).finally(function(){if(generation===state.generation){state.pending=false;state.controller=null;}});
+        if(cached)_drawSingleSiteCells(cached);
+        else if(state.loadedSite!==site)_setSingleSiteCellLoading(true);
+        // Current frame first, then every remaining advertised frame oldest to newest.
+        // Already running work finishes before the newly prioritized frame starts.
+        state.queue=[timestamp].concat(frames.filter(function(t){return t!==timestamp;})).map(function(t){
+            return {key:site+':'+t,timestamp:t};
+        }).filter(function(job){
+            const retry=state.retries.get(job.key);
+            return !state.cache.has(job.key)&&!(state.pending&&state.controller&&state.runningKey===job.key)&&(!retry||retry.count<=3);
+        });
+        _pumpSingleSiteCells();
     }
 
          function _activateSingleSiteRadarFrames(product, site) {
