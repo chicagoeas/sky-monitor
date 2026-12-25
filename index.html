@@ -19205,6 +19205,12 @@
             return;
         }
 
+        // A storm cell dot wins over any alert outline it sits inside.
+        const clickedCell = _stormCellAtContainerPoint(event.containerPoint);
+        if (clickedCell) {
+            _openStormCellPopup(clickedCell.cell, clickedCell.latLng);
+            return;
+        }
         if (openRoadConditionsPopupAt(event.latlng)) return;
         const clickedAlerts = reportingAlertEntriesAtLatLng(event.latlng);
         if (clickedAlerts.length) {
@@ -19223,6 +19229,7 @@
         // tooltip the old markers had are handled here.
         const isOverWebcam = roadWebcamHoverAt(overMarkerOrControl ? null : (event && event.containerPoint));
         const isOverAlert = !overMarkerOrControl && (isOverWebcam ||
+            !!_stormCellAtContainerPoint(event && event.containerPoint) ||
             !!roadConditionSegmentAt(event && event.latlng) ||
             reportingAlertEntriesAtLatLng(event && event.latlng).length > 0);
         if (isOverAlert === reportingAlertHoverCursorActive) return;
@@ -28558,6 +28565,70 @@
             if(el&&el.querySelector('.storm-cell-popup'))reportingMap.closePopup(popup);
         }catch(error){}
     }
+    // Extra pixels around a cell dot that still count as a click on it.
+    const SINGLE_SITE_CELL_HIT_TOLERANCE = 6;
+    // The storm cell dot under a point of the map container, if any. Alert
+    // outlines are drawn above the cell dots, so a click inside an alert never
+    // reaches the dot itself; this finds the dot from the click position.
+    function _stormCellAtContainerPoint(containerPoint) {
+        const state=singleSiteCellState;
+        if(!containerPoint||!reportingMap||!state.overlay||!reportingMap.hasLayer(state.overlay))return null;
+        let best=null,bestDistance=Infinity;
+        try{
+            state.overlay.eachLayer(function(layer){
+                const props=layer&&layer.feature&&layer.feature.properties;
+                if(!props||props.motion||!props.cell||!layer.getLatLng)return;
+                const latLng=layer.getLatLng();
+                const point=reportingMap.latLngToContainerPoint(latLng);
+                const radius=(layer.getRadius?Number(layer.getRadius()):6)||6;
+                const limit=radius+SINGLE_SITE_CELL_HIT_TOLERANCE;
+                const dx=point.x-containerPoint.x,dy=point.y-containerPoint.y;
+                const distance=Math.sqrt(dx*dx+dy*dy);
+                if(distance<=limit&&distance<bestDistance){
+                    bestDistance=distance;best={cell:props.cell,latLng:latLng};
+                }
+            });
+        }catch(error){return null;}
+        return best;
+    }
+    // Runs before Leaflet sees the click, so a storm cell dot inside an alert
+    // opens the cell popup instead of the alert covering it. Report markers,
+    // webcam dots, popups and controls keep their own clicks.
+    function _onStormCellClickCapture(ev) {
+        const map=reportingMap;
+        if(!map||ev.button)return;
+        if((map.dragging&&map.dragging.moved&&map.dragging.moved())||
+            (map.boxZoom&&map.boxZoom.moved&&map.boxZoom.moved()))return;
+        const target=ev.target,container=map.getContainer(),mapPane=map.getPane('mapPane');
+        if(!target||!target.closest)return;
+        if(target!==container&&!(mapPane&&mapPane.contains(target)))return;
+        if(target.closest('.leaflet-marker-icon, .leaflet-popup, .leaflet-control, button, a, input, select, label'))return;
+        // Storm report dots and anything stacked above them are handled by
+        // Leaflet first; the map click fallback picks up the cell otherwise.
+        const pane=target.closest('.leaflet-pane');
+        if(pane&&pane!==mapPane){
+            const z=parseInt(window.getComputedStyle(pane).zIndex,10);
+            if(isFinite(z)&&z>=620)return;
+        }
+        const point=map.mouseEventToContainerPoint(ev);
+        const hit=_stormCellAtContainerPoint(point);
+        if(!hit)return;
+        // A webcam dot on the same spot keeps its own click.
+        try{
+            if(typeof webcamCanvasLayer!=='undefined'&&webcamCanvasLayer&&map.hasLayer(webcamCanvasLayer)&&
+                typeof roadWebcamsShouldShow==='function'&&roadWebcamsShouldShow()&&
+                webcamCanvasLayer.itemAt&&webcamCanvasLayer.itemAt(point))return;
+        }catch(error){}
+        ev.stopPropagation();
+        reportingPopupHandledEvents.add(ev);
+        _openStormCellPopup(hit.cell,hit.latLng);
+    }
+    function _installStormCellClickCapture(map) {
+        const container=map&&map.getContainer&&map.getContainer();
+        if(!container||container._stormCellClickCaptureInstalled)return;
+        container._stormCellClickCaptureInstalled=true;
+        container.addEventListener('click',_onStormCellClickCapture,true);
+    }
     // Show or hide the drawn cells when the zoom level crosses the limit.
     function _refreshSingleSiteCellsForZoom() {
         const state=singleSiteCellState;
@@ -31576,6 +31647,7 @@
         }
         syncReportingMapInteractionMode();
         reportingMap.on('click', openReportingAlertPopupFromMapClick);
+        _installStormCellClickCapture(reportingMap);
         installReportingMapContextMenu(reportingMap);
         reportingMap.on('mousemove', syncReportingAlertHoverCursor);
         reportingMap.on('mouseout', clearReportingAlertHoverCursor);
