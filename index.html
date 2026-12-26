@@ -24391,32 +24391,67 @@
     }
 
     async function _fetchAllNwsAlertFeatures() {
-        const result = await fetchAllOfficialAlertJson(
-            WEATHER_WORKER_URL + '/api/official-alerts/us',
-            {
+        // Recover from a failed Worker feed using NWS directly. This is the
+        // complete nationwide feed, not a point lookup or an empty success.
+        try {
+            const result = await fetchAllOfficialAlertJson(
+                WEATHER_WORKER_URL + '/api/official-alerts/us?revision=all-alerts-recovery-v2',
+                {
+                    cache: 'no-store',
+                    headers: { 'Accept': 'application/geo+json, application/json' }
+                },
+                ALL_OFFICIAL_ALERT_REQUEST_TIMEOUT_MS
+            );
+            if (!result.response.ok || !Array.isArray(result.payload?.features)) {
+                throw new Error('NWS Worker feed returned HTTP ' + result.response.status);
+            }
+            return {
+                features: filterActiveNwsAlertFeatures(result.payload.features),
+                stale: result.response.headers.get('X-SkyMonitor-Cache') === 'STALE',
+                version: result.response.headers.get('X-SkyMonitor-Data-Version') || ''
+            };
+        } catch (workerError) {
+            console.warn('[SkyMonitor] Worker alert feed failed; trying NWS directly:', workerError);
+        }
+        const initialUrl = new URL('https://api.weather.gov/alerts/active?status=actual&message_type=alert,update');
+        let pageUrl = initialUrl.href;
+        const visited = new Set();
+        const features = [];
+        const deadline = Date.now() + ALL_OFFICIAL_ALERT_REQUEST_TIMEOUT_MS;
+        for (let page = 0; page < 20; page++) {
+            const target = new URL(pageUrl, initialUrl);
+            if (target.origin !== initialUrl.origin || target.pathname !== initialUrl.pathname ||
+                target.username || target.password || visited.has(target.href)) {
+                throw new Error('NWS fallback returned invalid pagination');
+            }
+            visited.add(target.href);
+            const remaining = deadline - Date.now();
+            if (remaining <= 0) throw new Error('NWS fallback feed deadline exceeded');
+            const result = await fetchAllOfficialAlertJson(target.href, {
                 cache: 'no-store',
                 headers: { 'Accept': 'application/geo+json, application/json' }
-            },
-            ALL_OFFICIAL_ALERT_REQUEST_TIMEOUT_MS
-        );
-        const response = result.response;
-        if (!response.ok) {
-            throw new Error('NWS active alerts returned HTTP ' + response.status);
+            }, remaining);
+            if (!result.response.ok || !Array.isArray(result.payload?.features)) {
+                throw new Error('NWS fallback feed returned HTTP ' + result.response.status);
+            }
+            features.push.apply(features, result.payload.features);
+            const next = result.payload.pagination?.next;
+            const nextLink = (result.payload.links || []).find(function(link) {
+                return String(link?.rel || '').toLowerCase() === 'next';
+            });
+            pageUrl = typeof next === 'string' ? next : next?.href || next?.url ||
+                nextLink?.href || nextLink?.url || '';
+            if (!pageUrl) {
+                return { features: filterActiveNwsAlertFeatures(features), stale: false, version: '' };
+            }
+            pageUrl = new URL(pageUrl, target).href;
         }
-        const payload = result.payload;
-        if (!payload || !Array.isArray(payload.features)) {
-            throw new Error('NWS active alert feed returned no feature list');
-        }
-        return {
-            features: filterActiveNwsAlertFeatures(payload.features),
-            stale: response.headers.get('X-SkyMonitor-Cache') === 'STALE',
-            version: response.headers.get('X-SkyMonitor-Data-Version') || ''
-        };
+        throw new Error('NWS fallback pagination incomplete');
     }
 
     async function _fetchAllCanadaAlertFeatures() {
         const result = await fetchAllOfficialAlertJson(
-            WEATHER_WORKER_URL + '/api/official-alerts/ca',
+            WEATHER_WORKER_URL + '/api/official-alerts/ca?revision=all-alerts-recovery-v2',
             {
                 cache: 'no-store',
                 headers: { 'Accept': 'application/geo+json, application/json' }
@@ -24827,7 +24862,7 @@
 
     async function _fetchAllOfficialAlertZoneShapeBatch(tokens, signal) {
         const result = await fetchAllOfficialAlertJson(
-            WEATHER_WORKER_URL + '/api/official-alerts/zones?zones=' +
+            WEATHER_WORKER_URL + '/api/official-alerts/zones?revision=all-alerts-recovery-v2&zones=' +
                 encodeURIComponent(tokens.join(',')),
             { headers: { 'Accept': 'application/json' } },
             ALL_OFFICIAL_ALERT_ZONE_REQUEST_TIMEOUT_MS,
