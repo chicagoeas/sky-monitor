@@ -25808,13 +25808,23 @@
         }));
     }
 
+    // Compare feed content, not object identity or JSON property order.
+    // A fresh download creates new objects even when no alert has changed.
+    function stableReportingAlertJson(value) {
+        return JSON.stringify(value, function(key, item) {
+            if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
+            const sorted = {};
+            Object.keys(item).sort().forEach(function(name) { sorted[name] = item[name]; });
+            return sorted;
+        });
+    }
+
     const allOfficialAlertGeometryTokens = new WeakMap();
-    let allOfficialAlertGeometryTokenSeq = 0;
     function allOfficialAlertGeometryToken(geometry) {
-        if (!geometry || typeof geometry !== 'object') return 0;
+        if (!geometry || typeof geometry !== 'object') return '';
         let token = allOfficialAlertGeometryTokens.get(geometry);
-        if (!token) {
-            token = ++allOfficialAlertGeometryTokenSeq;
+        if (token === undefined) {
+            token = stableReportingAlertJson(geometry);
             allOfficialAlertGeometryTokens.set(geometry, token);
         }
         return token;
@@ -26031,9 +26041,9 @@
                 const id = candidate.id;
                 const key = candidate.key;
                 const color = _allOfficialAlertColor(feature, eventName, country);
-                // Identify geometry by object identity instead of serializing
-                // thousands of coordinates for every alert on every render.
-                const renderFingerprint = JSON.stringify([
+                // Cache each geometry's content signature; unchanged geometry
+                // from a new download must keep its existing layer and popup.
+                const renderFingerprint = stableReportingAlertJson([
                     country, eventName, color,
                     allOfficialAlertGeometryToken(candidate.sourceGeometry), props
                 ]);
@@ -32909,6 +32919,77 @@
                     });
     }
 
+    // Build one feed in a detached group, then reconcile it with the live
+    // group. Unchanged layers (and their click handlers / loaded popup text)
+    // stay attached. No network or asynchronous work is allowed in drawFeed.
+    function reconcileLiveReportingAlertFeed(matchesFeed, drawFeed) {
+        const liveLayer = alertPolygonLayer;
+        const liveEntries = reportingPopupEntries;
+        const previous = liveEntries.filter(function(entry) {
+            return !entry.isAllOfficialAlert && matchesFeed(entry);
+        });
+        const stagedLayer = window.L.layerGroup();
+        let stagedEntries;
+        try {
+            alertPolygonLayer = stagedLayer;
+            reportingPopupEntries = [];
+            drawFeed();
+            stagedEntries = reportingPopupEntries;
+        } finally {
+            // Even a failed drawing pass leaves the last good feed on screen.
+            alertPolygonLayer = liveLayer;
+            reportingPopupEntries = liveEntries;
+        }
+        const fingerprint = function(entry) {
+            if (entry._liveAlertRenderFingerprint !== undefined) {
+                return entry._liveAlertRenderFingerprint;
+            }
+            const geojson = entry.layer.toGeoJSON();
+            // toGeoJSON includes source properties; loaded popup metadata and
+            // countdown strings are deliberately excluded from this signature.
+            entry._liveAlertRenderFingerprint = stableReportingAlertJson([
+                entry.source, entry.popupKey, entry.title, entry.color,
+                entry.nwsEventName || entry.allOfficialAlertEventName || '',
+                geojson, entry.nwsAlertProperties || entry.alertProperties || null
+            ]);
+            return entry._liveAlertRenderFingerprint;
+        };
+        const available = new Map();
+        previous.forEach(function(entry) {
+            const key = fingerprint(entry);
+            if (!available.has(key)) available.set(key, []);
+            available.get(key).push(entry);
+        });
+        const retained = new Set();
+        const nextEntries = stagedEntries.map(function(entry) {
+            const candidates = available.get(fingerprint(entry));
+            const existing = candidates && candidates.shift();
+            if (existing) {
+                retained.add(existing);
+                if (!liveLayer.hasLayer(existing.layer)) existing.layer.addTo(liveLayer);
+                return existing;
+            }
+            return entry;
+        });
+        // Only changed, cancelled, or expired alerts are removed. Only new or
+        // changed alerts are added. An unchanged refresh makes zero map edits.
+        previous.forEach(function(entry) {
+            if (!retained.has(entry) && liveLayer.hasLayer(entry.layer)) {
+                liveLayer.removeLayer(entry.layer);
+            }
+        });
+        nextEntries.forEach(function(entry) {
+            if (!retained.has(entry)) {
+                stagedLayer.removeLayer(entry.layer);
+                entry.layer.addTo(liveLayer);
+            }
+        });
+        const previousSet = new Set(previous);
+        reportingPopupEntries = liveEntries.filter(function(entry) {
+            return !previousSet.has(entry);
+        }).concat(nextEntries);
+    }
+
     // Refreshes only the live warning polygons, and redraws them only when
     // the combined feed content has changed since the last draw.
     async function refreshLiveNwsWarningsOnly() {
@@ -32937,15 +33018,9 @@
                 return entry.source === 'nws' && !entry.isAllOfficialAlert &&
                     !entry.archived && entry.nwsEventName !== 'Special Weather Statement';
             };
-            reportingPopupEntries.filter(isLiveWarningEntry).forEach(function(entry) {
-                if (entry.layer && alertPolygonLayer.hasLayer(entry.layer)) {
-                    alertPolygonLayer.removeLayer(entry.layer);
-                }
+            reconcileLiveReportingAlertFeed(isLiveWarningEntry, function() {
+                drawLiveNwsWarningFeatures(features, window.L);
             });
-            reportingPopupEntries = reportingPopupEntries.filter(function(entry) {
-                return !isLiveWarningEntry(entry);
-            });
-            drawLiveNwsWarningFeatures(features, window.L);
             liveNwsWarningSignatureDrawn = signature;
             setTimeout(preloadVisibleReportingNwsAlertMetadata, 0);
             if (allOfficialAlertsVisible) {
@@ -33053,10 +33128,8 @@
         // still show active NWS polygons, and a U.S. location should still
         // show Canadian polygons whenever they are in the map view.
         try {
-            // Download every polygon feed first (side by side), then clear
-            // and redraw the layer in one uninterrupted step. Clearing before
-            // the downloads left the map empty until they finished, which
-            // made every polygon blink on each refresh.
+            // Download the feeds side by side, keeping current polygons live.
+            // Reconcile each successful feed without redrawing unchanged alerts.
             const prefetchAlertFeed = function(url, options) {
                 return fetch(url, options).then(function(response) {
                     if (!response.ok) return { ok: false };
@@ -33094,43 +33167,34 @@
                 prefetchedAlertFeeds[1].ok ? prefetchedAlertFeeds[1].json() : null,
                 prefetchedAlertFeeds[3]
             );
-            const alertFeedOk = [
-                prefetchedAlertFeeds[0].ok, !!liveWarningFeatures, prefetchedAlertFeeds[2].ok
-            ];
-            // Nothing below waits on the network, so the old polygons are
-            // replaced by the new ones without an empty frame in between.
-            const previousMapAlerts = reportingPopupEntries.filter(function(entry) {
-                return !entry.isAllOfficialAlert &&
-                    (entry.source === 'nws' || entry.source === 'environment-canada');
-            });
-            alertPolygonLayer.clearLayers();
-            removeReportingPopupEntries('nws');
-            removeReportingPopupEntries('environment-canada');
-            previousMapAlerts.forEach(function(entry) {
-                const feedIndex = entry.source === 'environment-canada' ? 0 :
-                    (entry.nwsEventName === 'Special Weather Statement' ? 2 : 1);
-                if (entry.source === 'environment-canada' &&
-                    !allOfficialAlertCountryEnabled('CA')) return;
-                if (!alertFeedOk[feedIndex]) {
-                    reportingPopupEntries.push(entry);
-                    if (entry.layer) entry.layer.addTo(alertPolygonLayer);
-                }
-            });
             try {
                 var canadaRes = prefetchedAlertFeeds[0];
-                if (canadaRes.ok && allOfficialAlertCountryEnabled('CA')) {
+                if (!allOfficialAlertCountryEnabled('CA')) {
+                    reconcileLiveReportingAlertFeed(function(entry) {
+                        return entry.source === 'environment-canada';
+                    }, function() {});
+                } else if (canadaRes.ok) {
                     var canadaPayload = canadaRes.json();
                     var canadaFeatures = Array.isArray(canadaPayload.features)
                         ? canadaPayload.features : [];
-                    drawFrameCanadaAlerts(canadaFeatures, L_ref, frameTimestampMs);
+                    reconcileLiveReportingAlertFeed(function(entry) {
+                        return entry.source === 'environment-canada';
+                    }, function() {
+                        drawFrameCanadaAlerts(canadaFeatures, L_ref, frameTimestampMs);
+                    });
                 }
             } catch (e) {
                 console.warn('[SkyMonitor] Environment Canada map alerts failed:', e);
             }
             try {
                 if (liveWarningFeatures) {
-                    drawLiveNwsWarningFeatures(liveWarningFeatures, L_ref);
-                    liveNwsWarningSignatureDrawn =
+                    reconcileLiveReportingAlertFeed(function(entry) {
+                        return entry.source === 'nws' && !entry.archived &&
+                            entry.nwsEventName !== 'Special Weather Statement';
+                    }, function() {
+                        drawLiveNwsWarningFeatures(liveWarningFeatures, L_ref);
+                    });
+                    liveNwsWarningSignatureDrawn = frameTimestampMs + ':' +
                         liveNwsWarningSignature(liveWarningFeatures);
                     openDeepLinkedNwsRadarAlert();
                 }
@@ -33141,11 +33205,12 @@
                 const spsRes = prefetchedAlertFeeds[2];
                 if (spsRes.ok) {
                     const spsData = spsRes.json();
-                    registerIemSpsPolygons(
-                        spsData.features,
-                        L_ref,
-                        null
-                    );
+                    reconcileLiveReportingAlertFeed(function(entry) {
+                        return entry.source === 'nws' &&
+                            entry.nwsEventName === 'Special Weather Statement';
+                    }, function() {
+                        registerIemSpsPolygons(spsData.features, L_ref, null);
+                    });
                 }
             } catch (e) {
                 console.warn('[SkyMonitor] IEM SPS polygons failed:', e);
