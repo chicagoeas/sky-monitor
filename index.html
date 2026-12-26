@@ -24862,7 +24862,7 @@
 
     async function _fetchAllOfficialAlertZoneShapeBatch(tokens, signal) {
         const result = await fetchAllOfficialAlertJson(
-            WEATHER_WORKER_URL + '/api/official-alerts/zones?revision=all-alerts-recovery-v2&zones=' +
+            WEATHER_WORKER_URL + '/api/official-alerts/zones?revision=shared-boundaries-v4&zones=' +
                 encodeURIComponent(tokens.join(',')),
             { headers: { 'Accept': 'application/json' } },
             ALL_OFFICIAL_ALERT_ZONE_REQUEST_TIMEOUT_MS,
@@ -25639,15 +25639,33 @@
         return geoms;
     }
 
+    // Bulk union can fail on a large set of complex county/coastal rings.
+    // Retry as a balanced tree of smaller unions, preserving holes and islands
+    // and never replacing an alert footprint with a convex hull or bounding box.
+    function unionAlertDissolvePolygons(polygons, clipping) {
+        try {
+            return clipping.union.apply(clipping, polygons);
+        } catch (bulkError) {
+            function mergeRange(first, last) {
+                if (last - first === 1) return clipping.union(polygons[first]);
+                const middle = first + Math.floor((last - first) / 2);
+                return clipping.union(mergeRange(first, middle), mergeRange(middle, last));
+            }
+            if (!polygons.length) return [];
+            return mergeRange(0, polygons.length);
+        }
+    }
+
     const ALERT_DISSOLVE_WORKER_SOURCE = [
         "importScripts('https://cdn.jsdelivr.net/npm/polygon-clipping@0.15.7/dist/polygon-clipping.umd.min.js');",
         "var encodeAlertDissolveShapes = " + encodeAlertDissolveShapes.toString() + ";",
         "var decodeAlertDissolveShapes = " + decodeAlertDissolveShapes.toString() + ";",
+        "var unionAlertDissolvePolygons = " + unionAlertDissolvePolygons.toString() + ";",
         "self.onmessage = function(event) {",
         "  var data = event.data || {};",
         "  try {",
         "    var geoms = decodeAlertDissolveShapes(data.counts, data.coords);",
-        "    var merged = polygonClipping.union.apply(polygonClipping, geoms);",
+        "    var merged = unionAlertDissolvePolygons(geoms, polygonClipping);",
         "    var packed = encodeAlertDissolveShapes([merged || []]);",
         "    self.postMessage({ id: data.id, counts: packed.counts, coords: packed.coords },",
         "      [packed.counts.buffer, packed.coords.buffer]);",
@@ -25793,17 +25811,15 @@
         await Promise.all(pending.map(function(item) {
             return dissolveAlertPolygonsInWorker(item.polygons).then(function(result) {
                 if (!result) return;
-                if (result.error) {
-                    dissolvedAlertGeometryCache.set(item.geometry, item.geometry);
-                    return;
-                }
+                // A failed worker merge is not a successful geometry result.
+                // Leave it uncached so the synchronous fallback can retry.
+                if (result.error) return;
                 const coordinates = result.coordinates;
-                dissolvedAlertGeometryCache.set(
-                    item.geometry,
-                    coordinates && coordinates.length
-                        ? { type: 'MultiPolygon', coordinates: coordinates }
-                        : item.geometry
-                );
+                if (coordinates && coordinates.length) {
+                    dissolvedAlertGeometryCache.set(item.geometry, {
+                        type: 'MultiPolygon', coordinates: coordinates
+                    });
+                }
             });
         }));
     }
@@ -25835,28 +25851,7 @@
         if (dissolvedAlertGeometryCache.has(geometry)) {
             return dissolvedAlertGeometryCache.get(geometry);
         }
-        const polygons = [];
-        const collect = function(value) {
-            if (!value) return;
-            if (value.type === 'Feature') {
-                collect(value.geometry);
-            } else if (value.type === 'FeatureCollection') {
-                (value.features || []).forEach(collect);
-            } else if (value.type === 'GeometryCollection') {
-                (value.geometries || []).forEach(collect);
-            } else if (value.type === 'Polygon' &&
-                Array.isArray(value.coordinates) && value.coordinates.length) {
-                polygons.push([value.coordinates]);
-            } else if (value.type === 'MultiPolygon' &&
-                Array.isArray(value.coordinates)) {
-                value.coordinates.forEach(function(polygon) {
-                    if (Array.isArray(polygon) && polygon.length) {
-                        polygons.push([polygon]);
-                    }
-                });
-            }
-        };
-        collect(geometry);
+        const polygons = collectAlertDissolvePolygons(geometry);
         if (polygons.length < 2) {
             dissolvedAlertGeometryCache.set(geometry, geometry);
             return geometry;
@@ -25864,15 +25859,17 @@
         const clipping = window.polygonClipping;
         if (!clipping || typeof clipping.union !== 'function') return geometry;
         try {
-            const coordinates = clipping.union.apply(clipping, polygons);
+            const coordinates = unionAlertDissolvePolygons(polygons, clipping);
             const dissolved = coordinates && coordinates.length
                 ? { type: 'MultiPolygon', coordinates: coordinates }
                 : geometry;
-            dissolvedAlertGeometryCache.set(geometry, dissolved);
+            if (coordinates && coordinates.length) {
+                dissolvedAlertGeometryCache.set(geometry, dissolved);
+            }
             return dissolved;
         } catch (error) {
             console.warn('[SkyMonitor] Alert boundary dissolve failed; using source geometry.', error);
-            dissolvedAlertGeometryCache.set(geometry, geometry);
+            // Keep the source footprint visible, but retry on a later render.
             return geometry;
         }
     }
@@ -26025,6 +26022,7 @@
             return false;
         }
         let processedCount = 0;
+        let outlineMergeNeedsRetry = false;
         for (let candidateIndex = 0; candidateIndex < renderCandidates.length; candidateIndex++) {
                 if (renderGeneration !== allOfficialAlertRenderGeneration ||
                     !reportingFrameMatches(frameTimestampMs)) return false;
@@ -26037,6 +26035,10 @@
                 const feature = candidate.feature;
                 const eventName = candidate.eventName;
                 const geometry = dissolveAlertGeometry(candidate.sourceGeometry);
+                if (geometry === candidate.sourceGeometry &&
+                    collectAlertDissolvePolygons(candidate.sourceGeometry).length > 1) {
+                    outlineMergeNeedsRetry = true;
+                }
                 const props = candidate.props;
                 const id = candidate.id;
                 const key = candidate.key;
@@ -26045,7 +26047,7 @@
                 // from a new download must keep its existing layer and popup.
                 const renderFingerprint = stableReportingAlertJson([
                     country, eventName, color,
-                    allOfficialAlertGeometryToken(candidate.sourceGeometry), props
+                    allOfficialAlertGeometryToken(geometry), props
                 ]);
                 let cachedRecord = allOfficialAlertRenderedLayers.get(key);
                 if (cachedRecord &&
@@ -26206,7 +26208,8 @@
                 allOfficialAlertRenderedLayers.delete(key);
             }
         });
-        allOfficialAlertLastRenderSignature = nextRenderSignature;
+        // Do not let the render-signature shortcut freeze a failed dissolve.
+        allOfficialAlertLastRenderSignature = outlineMergeNeedsRetry ? '' : nextRenderSignature;
         allOfficialAlertRenderPending = false;
         syncReportingMapLayers();
         return true;
