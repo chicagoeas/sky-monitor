@@ -9094,10 +9094,31 @@
             if (latestEndMs > 0) {
                 properties.event_end_datetime = new Date(latestEndMs).toISOString();
             }
+            // Reuse the merged outline while its member areas are unchanged,
+            // so a refresh does not make the map rebuild the same alert.
+            var groupedGeometryCache = _groupEnvironmentCanadaAlertFeatures._geometryCache ||
+                (_groupEnvironmentCanadaAlertFeatures._geometryCache = new Map());
+            var memberGeometries = group.map(function(feature) {
+                return feature && feature.geometry;
+            });
+            var cachedGroup = groupedGeometryCache.get(entry.key);
+            var groupedGeometry = cachedGroup &&
+                cachedGroup.members.length === memberGeometries.length &&
+                cachedGroup.members.every(function(geometry, memberIndex) {
+                    return geometry === memberGeometries[memberIndex];
+                }) ? cachedGroup.geometry : null;
+            if (!groupedGeometry) {
+                groupedGeometry = { type: 'MultiPolygon', coordinates: polygons };
+                if (groupedGeometryCache.size > 600) groupedGeometryCache.clear();
+                groupedGeometryCache.set(entry.key, {
+                    members: memberGeometries,
+                    geometry: groupedGeometry
+                });
+            }
             result.push(Object.assign({}, first, {
                 id: entry.key,
                 properties: properties,
-                geometry: { type: 'MultiPolygon', coordinates: polygons }
+                geometry: groupedGeometry
             }));
             return result;
         }, []);
@@ -18424,7 +18445,21 @@
         return age >= 0 && age <= maxAgeMs;
     }
 
+    // The frame the map overlays were last wiped and reloaded for.
+    let reportingOverlayFrameTimestampMs = null;
+
     function refreshReportingFrameOverlays() {
+        // The radar frame list is re-read on every auto-refresh. While the
+        // live map stays on the same frame, the overlays already on screen
+        // are still the right ones: the refresh timer reloads their data and
+        // each loader swaps only what changed. Wiping here made every alert
+        // disappear and draw again on each auto-refresh.
+        const overlayFrameTimestampMs = reportingFrameTimestampMs();
+        if (!historicalRadarState.active && !historicalRadarPending &&
+            reportingOverlayFrameTimestampMs === overlayFrameTimestampMs) {
+            return;
+        }
+        reportingOverlayFrameTimestampMs = overlayFrameTimestampMs;
         // Invalidate pending loads before they can paint another frame's data.
         ++historicalRadarRequestId;
         ++customSkyAlertLoadGeneration;
@@ -24561,6 +24596,50 @@
         return allOfficialAlertTypesPromise;
     }
 
+    // A refreshed feed arrives as brand-new objects even for alerts that did
+    // not change. Hand the unchanged alerts their previous geometry objects
+    // so the map recognises them and leaves their drawn outlines alone.
+    function _carryOverAllOfficialAlertGeometry(previousFeatures, latestFeatures) {
+        if (!Array.isArray(previousFeatures) || !previousFeatures.length ||
+            !Array.isArray(latestFeatures)) return;
+        const idOf = function(feature) {
+            const props = feature && feature.properties || {};
+            return String(props.id || (feature && feature.id) || props.feature_id || '');
+        };
+        const areaKeyOf = function(feature) {
+            const props = feature && feature.properties || {};
+            return JSON.stringify([
+                props.affectedZones || null, props.geocode || null,
+                props.areaDesc || null, props.feature_name_en || null,
+                props.coordinates || props.center || props.centroid || null
+            ]);
+        };
+        const previousById = new Map();
+        previousFeatures.forEach(function(feature) {
+            const id = idOf(feature);
+            if (id && !previousById.has(id)) previousById.set(id, feature);
+        });
+        latestFeatures.forEach(function(feature) {
+            if (!feature) return;
+            const id = idOf(feature);
+            const previous = id ? previousById.get(id) : null;
+            if (!previous || previous === feature) return;
+            try {
+                if (feature.geometry) {
+                    if (previous.geometry && previous.geometry !== feature.geometry &&
+                        JSON.stringify(previous.geometry) === JSON.stringify(feature.geometry)) {
+                        feature.geometry = previous.geometry;
+                    }
+                } else if (!previous.geometry && previous._reportingResolvedGeometry &&
+                    !feature._reportingResolvedGeometry &&
+                    areaKeyOf(previous) === areaKeyOf(feature)) {
+                    feature._reportingResolvedGeometry = previous._reportingResolvedGeometry;
+                    feature._reportingGeometryPartial = !!previous._reportingGeometryPartial;
+                }
+            } catch (error) {}
+        });
+    }
+
     async function ensureAllOfficialAlertData(forceRefresh) {
         if (!forceRefresh && allOfficialAlertDataFetchedAt &&
             Date.now() - allOfficialAlertDataFetchedAt < 180000) {
@@ -24584,6 +24663,9 @@
                     ? latest.features : [];
                 const latestVersion = String(latest.version || '');
                 if (!latestVersion || latestVersion !== allOfficialAlertDataVersions.US) {
+                    _carryOverAllOfficialAlertGeometry(
+                        allOfficialAlertFeatures.US, latestFeatures
+                    );
                     allOfficialAlertFeatures.US = latestFeatures;
                     allOfficialAlertDataVersions.US = latestVersion;
                     allOfficialAlertDataRevision++;
@@ -24604,6 +24686,9 @@
                     ? latest.features : [];
                 const latestVersion = String(latest.version || '');
                 if (!latestVersion || latestVersion !== allOfficialAlertDataVersions.CA) {
+                    _carryOverAllOfficialAlertGeometry(
+                        allOfficialAlertFeatures.CA, latestFeatures
+                    );
                     allOfficialAlertFeatures.CA = latestFeatures;
                     allOfficialAlertDataVersions.CA = latestVersion;
                     allOfficialAlertDataRevision++;
@@ -25942,15 +26027,21 @@
                     )) continue;
                 const sourceGeometry = feature.geometry ||
                     feature._reportingResolvedGeometry;
-                if (!sourceGeometry) continue;
-                if (country === 'US' &&
-                    _allOfficialAlertFeatureIsCoveredByExistingPolygon(
-                        feature, eventName, coverageIndex
-                    )) continue;
                 const props = feature.properties || {};
                 const id = String(props.id || feature.id || props.feature_id ||
                     [country, eventName, props.areaDesc || props.feature_name_en || '', index].join('|'));
                 const key = country + '|' + id;
+                if (!sourceGeometry) {
+                    // The outline is still being looked up after a feed
+                    // refresh. Keep what is already drawn for this alert
+                    // rather than removing it and drawing it again.
+                    if (!allOfficialAlertGeometryResolutionDone) eligibleAlertKeys.add(key);
+                    continue;
+                }
+                if (country === 'US' &&
+                    _allOfficialAlertFeatureIsCoveredByExistingPolygon(
+                        feature, eventName, coverageIndex
+                    )) continue;
                 if (seenRenderKeys.has(key)) continue;
                 seenRenderKeys.add(key);
                 eligibleAlertKeys.add(key);
