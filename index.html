@@ -18589,6 +18589,7 @@
     let customSkyDeepLinkHandled = false;
     let nwsRadarDeepLinkHandled = false;
     let customSkyDeepLinkEntry = null;
+    let historicalRadarSingleSite = null;
     // Keep the archive feature that activated historical mode available for
     // subsequent frame reloads. The live feed is active-only and may omit the
     // long-fused alert immediately after the first archive probe.
@@ -19631,7 +19632,7 @@
             toggleReportingRadar();
         }
         if (!radarSingleSiteEnabled) {
-            toggleSingleSiteRadar(true);
+            toggleSingleSiteRadar(true, target);
         }
         singleSiteRadarTargetLocation = target;
         singleSiteRadarRequestId++;
@@ -20097,6 +20098,7 @@
         if (!bounds.isValid()) return false;
 
         customSkyDeepLinkHandled = true;
+        _targetSingleSiteRadarForAlert(bounds);
         syncReportingMapDayNightState();
         highlightCustomSkyDeepLinkEntry(entry);
         localStorage.setItem('report_custom_sky_alerts', '1');
@@ -21707,14 +21709,17 @@
              }
          }
 
-         function toggleSingleSiteRadar(enabled) {
+         function toggleSingleSiteRadar(enabled, targetLocation) {
              if (!isSingleSiteRadarAvailable()) {
                  radarSingleSiteEnabled = false;
                  syncRadarTypeProductMenu();
                  return;
              }
              radarSingleSiteEnabled = typeof enabled === 'boolean' ? enabled : !radarSingleSiteEnabled;
-             if (radarSingleSiteEnabled) stopLiveRadarPlayback();
+             if (radarSingleSiteEnabled) {
+                 stopLiveRadarPlayback();
+                 singleSiteRadarTargetLocation = targetLocation || _reportingRadarMapCenter();
+             }
              localStorage.setItem('report_radar_single_site', radarSingleSiteEnabled ? '1' : '0');
              if (!radarSingleSiteEnabled) { singleSiteRadarTargetLocation = null; _resetSingleSiteCells(''); }
              singleSiteRadarRequestId++;
@@ -28580,7 +28585,59 @@
              loadSingleSiteRadarProducts(reportingRadarSite);
          }
 
+    // Alert links override a previous site or location without changing the
+    // user's selected radar type, map pin, weather location, or archive time.
+    function _targetSingleSiteRadarForAlert(bounds) {
+        if (!radarSingleSiteEnabled || !isSingleSiteRadarAvailable() ||
+            !bounds || !bounds.isValid()) return;
+        const center = bounds.getCenter();
+        const target = { lat: Number(center.lat), lon: Number(center.lng) };
+        if (!isFinite(target.lat) || !isFinite(target.lon) ||
+            Math.abs(target.lat) > 90 || Math.abs(target.lon) > 180) return;
+        singleSiteRadarTargetLocation = target;
+        singleSiteRadarRequestKey = '';
+        singleSiteRadarLocationKey = '';
+        if (!historicalRadarState.active) {
+            singleSiteRadarRequestId++;
+            setReportingRadarLayerForLocation();
+            return;
+        }
+        // The archive tile service supports individual sites as well as the
+        // mosaic. Keep the linked alert's historical clock intact.
+        const requestId = ++singleSiteRadarRequestId;
+        const archiveState = historicalRadarState;
+        _fetchNwsRadarStations().then(function(payload) {
+            if (requestId !== singleSiteRadarRequestId || !radarSingleSiteEnabled ||
+                historicalRadarState !== archiveState || !archiveState.active) return;
+            const site = _selectNearestNwsRadar(payload, target);
+            if (!site) return;
+            historicalRadarSingleSite = site;
+            reportingRadarSite = site;
+            stopHistoricalRadarPlayback();
+            _cancelHistoricalRadarLayerTransition();
+            clearHistoricalRadarPrefetch();
+            _setHistoricalRadarFrame(archiveState.index);
+        }).catch(function(error) {
+            if (requestId !== singleSiteRadarRequestId) return;
+            console.warn('[SkyMonitor] Alert radar site lookup failed:', error);
+        });
+    }
+
+    function _reportingRadarMapCenter() {
+        if (!reportingMap || typeof reportingMap.getCenter !== 'function') return null;
+        const center = reportingMap.getCenter();
+        const point = center && typeof center.wrap === 'function' ? center.wrap() : center;
+        const la = Number(point && point.lat), lo = Number(point && point.lng);
+        return point && isFinite(la) && isFinite(lo) && la >= -90 && la <= 90 && lo >= -180 && lo <= 180
+            ? { lat: la, lon: lo } : null;
+    }
+
+    // Snapshot a restored Single Site session's map center on its first lookup.
+    // Later pans must not silently switch the selected radar.
     function _reportingRadarLocation() {
+        if (radarSingleSiteEnabled && !singleSiteRadarTargetLocation) {
+            singleSiteRadarTargetLocation = _reportingRadarMapCenter();
+        }
         const candidates = [
              singleSiteRadarTargetLocation
                  ? [singleSiteRadarTargetLocation.lat, singleSiteRadarTargetLocation.lon] : [null, null],
@@ -29460,7 +29517,7 @@
                   nextLayer._historicalRadarTimestampMs = historicalRadarState.timestampMs;
                  reportingRadarLayer = nextLayer;
                  reportingRadarLayerMode = 'historical';
-                 reportingRadarSite = null;
+                 reportingRadarSite = radarSingleSiteEnabled ? historicalRadarSingleSite : null;
                  const revealHistoricalLayer = function() {
                      if (reportingRadarLayer !== nextLayer) return;
                      if (radarVisible) {
@@ -29811,8 +29868,16 @@
             pad(stamp.getUTCDate()) +
             pad(stamp.getUTCHours()) +
             pad(stamp.getUTCMinutes());
+        const siteId = radarSingleSiteEnabled && historicalRadarSingleSite
+            ? String(historicalRadarSingleSite.id || '').toUpperCase() : '';
+        // IEM individual-site imagery is archived from 2012 onward. N0B
+        // replaces the legacy high-resolution reflectivity imagery in 2022.
+        const useSite = /^[A-Z0-9]{4}$/.test(siteId) && timestampMs >= Date.UTC(2012, 0, 1);
+        const archiveSite = useSite ? (siteId.charAt(0) === 'K' ? siteId.slice(1) : siteId) : 'USCOMP';
+        const archiveProduct = useSite
+            ? (timestampMs >= Date.UTC(2022, 2, 29) ? 'N0B' : 'N0Q') : product;
         return 'https://mesonet.agron.iastate.edu/cache/tile.py/1.0.0/' +
-            'ridge::USCOMP-' + product + '-' + utcStamp + '/{z}/{x}/{y}.png';
+            'ridge::' + archiveSite + '-' + archiveProduct + '-' + utcStamp + '/{z}/{x}/{y}.png';
     }
 
     function clearHistoricalRadarPrefetch() {
@@ -30675,6 +30740,7 @@
 
         const bounds = window.L.geoJSON(feature).getBounds();
         if (bounds.isValid()) {
+            _targetSingleSiteRadarForAlert(bounds);
             reportingMap.fitBounds(bounds, { padding: [30, 30], maxZoom: 11 });
         }
         _setHistoricalRadarFrame(0);
@@ -30724,6 +30790,7 @@
             timestampMs: 0
         };
         historicalRadarRequestedMs = 0;
+        historicalRadarSingleSite = null;
         historicalRadarRequestId++;
         historicalRadarPending = false;
         if ((window.location.pathname.replace(/\/+$/, '') || '/') === '/radar/historical') {
@@ -32599,6 +32666,7 @@
         if (!bounds.isValid()) return false;
 
         nwsRadarDeepLinkHandled = true;
+        _targetSingleSiteRadarForAlert(bounds);
         alertsVisible = true;
         localStorage.setItem('report_alerts_on', '1');
         const toggle = document.getElementById('alerts-toggle-cb');
