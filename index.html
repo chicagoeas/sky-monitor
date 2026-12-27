@@ -31349,6 +31349,10 @@
             if (!result || !Number.isFinite(result.lat) || !Number.isFinite(result.lon)) return;
             if (result.lat < -90 || result.lat > 90 || result.lon < -180 || result.lon > 180) return;
             if (!_reportingContextRadarIsLive()) return;
+            if (result.radarSite) {
+                _reportingContextSelectRadar(result.radarSite);
+                return;
+            }
             // Aiming the "nearest radar" lookup at the searched place makes
             // the normal Single Site flow pick and load the closest site.
             singleSiteRadarTargetLocation = { lat: result.lat, lon: result.lon };
@@ -31361,7 +31365,67 @@
 
         const locationSearchCache = new Map();
 
+        // Radar station results are available only in live Single Site mode.
+        // Keep the place cache separate so switching modes never reuses site results.
         async function searchMapLocations(rawQuery, signal) {
+            const query = String(rawQuery || '').trim();
+            if (!query) return [];
+            let radarResults = [];
+            if (_reportingContextRadarIsLive() && !parseCoordinateSearchQuery(query)) {
+                try {
+                    const payload = await _fetchNwsRadarStations();
+                    if (signal && signal.aborted) throw _geocodeAbortError();
+                    if (_reportingContextRadarIsLive()) {
+                        radarResults = findRadarSearchResults(_nwsRadarSites(payload), query);
+                    }
+                } catch (error) {
+                    if (error && error.name === 'AbortError') throw error;
+                    // Station inventory outages must not disable normal place searches.
+                }
+            }
+            // An exact station ID should resolve promptly without a geocoder lookup.
+            const exactSite = radarResults.find((result) =>
+                radarSearchIdMatches(result.radarSite, query));
+            if (exactSite) return [exactSite];
+            try {
+                const places = await searchMapPlaces(query, signal);
+                if (!_reportingContextRadarIsLive()) radarResults = [];
+                return radarResults.concat(places).slice(0, LOCATION_SEARCH_MAX_RESULTS);
+            } catch (error) {
+                if (error && error.name === 'AbortError') throw error;
+                if (radarResults.length && _reportingContextRadarIsLive()) return radarResults;
+                throw error;
+            }
+        }
+
+        function radarSearchIdMatches(site, query) {
+            const id = _radarSiteDisplayId(site).toUpperCase();
+            const term = String(query || '').trim().toUpperCase();
+            return id === term || (id.charAt(0) === 'K' && id.slice(1) === term);
+        }
+
+        function findRadarSearchResults(sites, query) {
+            const term = String(query || '').trim().toLowerCase();
+            if (!term) return [];
+            return sites.filter((site) =>
+                radarSearchIdMatches(site, query) ||
+                _radarSiteDisplayId(site).toLowerCase().includes(term) ||
+                String(site.name || '').toLowerCase().includes(term)
+            ).sort((a, b) =>
+                Number(radarSearchIdMatches(b, query)) - Number(radarSearchIdMatches(a, query)) ||
+                _radarSiteDisplayId(a).localeCompare(_radarSiteDisplayId(b))
+            ).slice(0, LOCATION_SEARCH_MAX_RESULTS).map((site) => ({
+                primary: _radarSiteDisplayId(site) + (site.name ? ' — ' + site.name : ''),
+                secondary: 'NEXRAD radar site',
+                lat: site.lat,
+                lon: site.lon,
+                addresstype: 'radar',
+                boundingbox: null,
+                radarSite: site
+            }));
+        }
+
+        async function searchMapPlaces(rawQuery, signal) {
             const query = String(rawQuery || '').trim();
             if (!query) return [];
 
