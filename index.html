@@ -25982,19 +25982,39 @@
                         eventName,
                         allOfficialAlertDefaultOn(country, eventName)
                     )) continue;
-                const sourceGeometry = feature.geometry ||
-                    feature._reportingResolvedGeometry;
-                if (!sourceGeometry) continue;
-                if (country === 'US' &&
-                    _allOfficialAlertFeatureIsCoveredByExistingPolygon(
-                        feature, eventName, coverageIndex
-                    )) continue;
                 const props = feature.properties || {};
                 const id = String(props.id || feature.id || props.feature_id ||
                     [country, eventName, props.areaDesc || props.feature_name_en || '', index].join('|'));
                 const key = country + '|' + id;
                 if (seenRenderKeys.has(key)) continue;
                 seenRenderKeys.add(key);
+                const sourceGeometry = feature.geometry ||
+                    feature._reportingResolvedGeometry;
+                if (!sourceGeometry) {
+                    // A refreshed NWS feature can arrive before its zone
+                    // geometry. Keep its existing layer visible while that
+                    // geometry resolves instead of removing it and slowly
+                    // redrawing the whole All Alerts overlay. Alerts that were
+                    // cancelled, expired, filtered out, or have no zones never
+                    // reach this preservation branch.
+                    const cachedRecord = allOfficialAlertRenderedLayers.get(key);
+                    const pendingZoneGeometry = country === 'US' &&
+                        _allOfficialAlertZoneUrls(feature).length > 0;
+                    if (cachedRecord && pendingZoneGeometry) {
+                        eligibleAlertKeys.add(key);
+                        if (!allOfficialAlertLayer.hasLayer(cachedRecord.layer)) {
+                            cachedRecord.layer.addTo(allOfficialAlertLayer);
+                        }
+                        if (!reportingPopupEntries.includes(cachedRecord.popupEntry)) {
+                            reportingPopupEntries.push(cachedRecord.popupEntry);
+                        }
+                    }
+                    continue;
+                }
+                if (country === 'US' &&
+                    _allOfficialAlertFeatureIsCoveredByExistingPolygon(
+                        feature, eventName, coverageIndex
+                    )) continue;
                 eligibleAlertKeys.add(key);
                 // Keep every active, eligible alert in the layer group. Leaflet
                 // clips paths to the viewport itself; viewport filtering here
@@ -28281,6 +28301,7 @@
         if (!frames.length) throw new Error('LibreWXR returned no radar frames');
 
         const previousTimestamp = liveRadarState.source === 'single' ? 0 : liveRadarState.timestampMs;
+        const previousOverlayFrameTimestamp = reportingFrameTimestampMs();
         const wasAtCurrentScan = liveRadarState.active &&
             liveRadarState.index === liveRadarState.currentIndex;
         const currentIndex = past.length ? past.length - 1 : 0;
@@ -28299,7 +28320,15 @@
         liveRadarInitialLoadComplete = true;
         _renderLiveRadarControls();
         _setHistoricalRadarStatus('');
-        _setLiveRadarFrame(nextIndex);
+        // A new current radar scan is not a new alert-time frame. Keep all
+        // existing alert overlays in place unless the selected past/current
+        // frame actually changes; the normal map-data refresh adds and removes
+        // individual alerts as needed.
+        const nextOverlayFrameTimestamp = nextIndex === currentIndex ? 0 : frames[nextIndex];
+        _setLiveRadarFrame(
+            nextIndex,
+            previousOverlayFrameTimestamp !== nextOverlayFrameTimestamp
+        );
     }
 
     function _loadLiveRadarFrames() {
@@ -28346,7 +28375,7 @@
         });
     }
 
-    function _setLiveRadarFrame(index) {
+    function _setLiveRadarFrame(index, refreshOverlays) {
         if (!liveRadarState.active || !liveRadarState.frames.length) return;
         const safeIndex = Math.max(0, Math.min(
             Number(index) || 0,
@@ -28355,7 +28384,9 @@
         liveRadarState.index = safeIndex;
         liveRadarState.timestampMs = liveRadarState.frames[safeIndex];
         _renderLiveRadarControls();
-        refreshReportingFrameOverlays();
+        if (refreshOverlays !== false) {
+            refreshReportingFrameOverlays();
+        }
         if (liveRadarState.source === 'single') {
             if (reportingRadarLayerMode !== 'single' || !reportingRadarLayer ||
                 typeof reportingRadarLayer.setParams !== 'function') return;
@@ -28883,6 +28914,7 @@
              const sameSource = liveRadarState.source === 'single' &&
                  String(liveRadarState.sourceKey || '').split(':')[0] === String(site && site.id || '');
              const previousTimestamp = sameSource ? liveRadarState.timestampMs : 0;
+             const previousOverlayFrameTimestamp = reportingFrameTimestampMs();
              const productChanged = sameSource && liveRadarState.sourceKey !== key;
              const followLatest = !sameSource || (!productChanged && liveRadarState.index === liveRadarState.currentIndex);
              stopLiveRadarPlayback();
@@ -28894,11 +28926,18 @@
              const frames = product && Array.isArray(product.frames) ? product.frames : [];
              const currentIndex = Math.max(0, frames.length - 1);
              const index = followLatest ? currentIndex : _liveRadarNearestFrameIndex(frames, previousTimestamp, currentIndex);
+             const nextTimestampMs = productChanged && previousTimestamp
+                 ? previousTimestamp : (frames[index] || 0);
+             const nextOverlayFrameTimestamp = index === currentIndex ? 0 : nextTimestampMs;
              liveRadarState = { active: true, source: 'single', sourceKey: key,
                  frames: frames, pastCount: frames.length, currentIndex: currentIndex,
-                 index: index, timestampMs: productChanged && previousTimestamp ? previousTimestamp : (frames[index] || 0) };
+                 index: index, timestampMs: nextTimestampMs };
              liveRadarInitialLoadComplete = frames.length > 0;
-             refreshReportingFrameOverlays();
+             // Product/scan-list refreshes must not clear every alert layer
+             // when the selected alert-time frame is unchanged.
+             if (previousOverlayFrameTimestamp !== nextOverlayFrameTimestamp) {
+                 refreshReportingFrameOverlays();
+             }
          }
 
          function loadSingleSiteRadarProducts(site) {
