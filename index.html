@@ -2491,6 +2491,21 @@
         #historical-radar-slider:focus-visible::-moz-range-thumb {
             box-shadow: 0 0 0 2px #07131d, 0 0 0 5px #4fc3f7;
         }
+        #radar-type-menu-button {
+            position: relative; display: inline-flex; align-items: center;
+            justify-content: center; flex: 0 0 30px; width: 30px; height: 26px;
+            border: 1px solid rgba(129,212,250,0.45); border-radius: 6px;
+            background: #0f2a45; color: #4fc3f7; cursor: pointer;
+        }
+        #radar-type-menu-button:focus-within { outline: 2px solid #81d4fa; outline-offset: 2px; }
+        #radar-type-menu-button svg { pointer-events: none; }
+        #radar-type-product-menu {
+            position: absolute; inset: 0; width: 100%; height: 100%;
+            opacity: 0; cursor: pointer; font-size: 14px; text-transform: none;
+        }
+        #radar-type-product-menu optgroup, #radar-type-product-menu option {
+            background: #0f2a45; color: #e3f2fd; text-transform: none;
+        }
         .radar-timeline-wrap {
             position: relative;
             padding-top: 0;
@@ -4198,6 +4213,15 @@
                 <div class="historical-radar-heading">
                     <span id="historical-radar-kicker">Historical radar</span>
                     <span style="display:flex;align-items:center;gap:7px;">
+                        <label id="radar-type-menu-button" title="Radar type and product">
+                            <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M19.1 4.9a10 10 0 1 1-14.2 0"/><path d="M16.2 7.8a6 6 0 1 1-8.4 0"/><circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none"/></svg>
+                            <select id="radar-type-product-menu" aria-label="Radar type and product" onchange="onRadarTypeProductMenuChange(this.value)">
+                                <optgroup label="Radar Type">
+                                    <option value="type:global">Global Composite</option>
+                                    <option value="type:single">Single Site</option>
+                                </optgroup>
+                            </select>
+                        </label>
                         <button id="historical-radar-time-button" type="button" onclick="openRadarTimelineTime()" aria-label="Selected radar scan time">--</button>
                         <button id="historical-radar-play" type="button"
                             onclick="toggleRadarTimelinePlayback()"
@@ -4288,16 +4312,10 @@
                     <span style="font-size:0.82em; color:#ccc;">&#128225; Radar Overlay <span id="radar-us-only" style="display:none; color:#8aa0b5; font-size:0.9em;">(US only)</span></span>
                     <label class="ios-toggle"><input type="checkbox" id="radar-toggle-cb" checked onchange="toggleReportingRadar()"><span class="ios-toggle-track"></span></label>
                 </div>
-                 <div id="single-site-radar-row" style="display:none; justify-content:space-between; align-items:center; margin:-2px 0 10px 18px; padding-left:10px; border-left:2px solid rgba(79,195,247,0.35);">
-                     <span style="font-size:0.78em; color:#aab7c4;">Use Single Site <span id="single-site-radar-status" style="display:none; color:#718496; font-size:0.88em;"></span></span>
-                     <label class="ios-toggle"><input type="checkbox" id="single-site-radar-cb" onchange="toggleSingleSiteRadar()"><span class="ios-toggle-track"></span></label>
-                 </div>
-                 <div id="single-site-radar-product-row" style="display:none; justify-content:space-between; align-items:center; margin:-2px 0 10px 18px; padding-left:10px; border-left:2px solid rgba(79,195,247,0.2);">
-                     <span style="font-size:0.76em; color:#91a4b5;">Radar Product</span>
-                     <select id="single-site-radar-product" onchange="onSingleSiteRadarProductChange()" disabled style="max-width:190px; padding:4px 6px; border-radius:6px; border:1px solid rgba(79,195,247,0.35); background:#18242d; color:#d8e2e9; font-size:0.74em;">
-                         <option>Loading products...</option>
-                     </select>
-                 </div>
+                <span id="single-site-radar-status" hidden></span>
+                <select id="single-site-radar-product" hidden disabled aria-hidden="true" tabindex="-1">
+                    <option value="">Loading products...</option>
+                </select>
                 <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
                     <span style="font-size:0.82em; color:#ccc;">&#9888;&#65039; Alert Polygons <span id="alerts-us-only" style="display:none; color:#8aa0b5; font-size:0.9em;"></span></span>
                     <label class="ios-toggle"><input type="checkbox" id="alerts-toggle-cb" checked onchange="toggleAlertPolygons()"><span class="ios-toggle-track"></span></label>
@@ -19613,9 +19631,7 @@
             toggleReportingRadar();
         }
         if (!radarSingleSiteEnabled) {
-            const siteCb = document.getElementById('single-site-radar-cb');
-            if (siteCb) siteCb.checked = true;
-            toggleSingleSiteRadar();
+            toggleSingleSiteRadar(true);
         }
         singleSiteRadarTargetLocation = target;
         singleSiteRadarRequestId++;
@@ -21416,6 +21432,7 @@
                  option.value = '';
                  select.appendChild(option);
                  select.disabled = true;
+                 syncRadarTypeProductMenu();
                  return;
              }
              displayProducts.forEach(function(product) {
@@ -21445,6 +21462,7 @@
              localStorage.setItem('report_radar_product', radarSingleSiteProduct);
              localStorage.setItem('report_radar_product_family', radarSingleSiteProductFamily);
              select.disabled = false;
+             syncRadarTypeProductMenu();
          }
 
          function _clearSingleSiteRadarSites() {
@@ -21618,17 +21636,64 @@
              refreshSingleSiteRadarMarkersForZoom();
          }
 
-         function updateSingleSiteRadarControl() {
-             const row = document.getElementById('single-site-radar-row');
-             const productRow = document.getElementById('single-site-radar-product-row');
-             const cb = document.getElementById('single-site-radar-cb');
-             const advanced = isSingleSiteRadarAvailable();
-             if (row) row.style.display = advanced && radarVisible ? 'flex' : 'none';
-             if (productRow) {
-                 productRow.style.display = advanced && radarVisible && radarSingleSiteEnabled
-                     ? 'flex' : 'none';
+         // An actual select over the icon preserves the browser's native list,
+         // including its optgroup headings and keyboard/touch behavior.
+         function syncRadarTypeProductMenu() {
+             const menu = document.getElementById('radar-type-product-menu');
+             const products = document.getElementById('single-site-radar-product');
+             const button = document.getElementById('radar-type-menu-button');
+             if (!menu) return;
+             menu.replaceChildren();
+             const types = document.createElement('optgroup');
+             types.label = 'Radar Type';
+             [['type:global', 'Global Composite'], ['type:single', 'Single Site']].forEach(function(item) {
+                 const option = document.createElement('option');
+                 option.value = item[0]; option.textContent = item[1];
+                 option.disabled = item[0] === 'type:single' && !isSingleSiteRadarAvailable();
+                 types.appendChild(option);
+             });
+             menu.appendChild(types);
+             if (radarSingleSiteEnabled && products) {
+                 const group = document.createElement('optgroup');
+                 group.label = 'Radar Product';
+                 Array.from(products.options).forEach(function(product) {
+                     const option = document.createElement('option');
+                     option.value = 'product:' + product.value;
+                     option.textContent = product.textContent;
+                     option.disabled = products.disabled || !product.value;
+                     group.appendChild(option);
+                 });
+                 menu.appendChild(group);
              }
-             if (cb) cb.checked = advanced && radarSingleSiteEnabled;
+             const currentProduct = radarSingleSiteEnabled && products && !products.disabled && products.value;
+             menu.value = currentProduct ? 'product:' + currentProduct
+                 : radarSingleSiteEnabled ? 'type:single' : 'type:global';
+             if (button) button.title = radarSingleSiteEnabled
+                 ? 'Single Site — Radar type and product' : 'Global Composite — Radar type';
+         }
+
+         function onRadarTypeProductMenuChange(value) {
+             if (value === 'type:global' || value === 'type:single') {
+                 const enabled = value === 'type:single';
+                 if (enabled && !isSingleSiteRadarAvailable()) { syncRadarTypeProductMenu(); return; }
+                 if (historicalRadarState.active) deactivateHistoricalRadarMode();
+                 if (enabled !== radarSingleSiteEnabled) toggleSingleSiteRadar(enabled);
+                 else syncRadarTypeProductMenu();
+             } else if (String(value).indexOf('product:') === 0 && radarSingleSiteEnabled) {
+                 const products = document.getElementById('single-site-radar-product');
+                 const id = value.slice(8);
+                 if (!products || products.disabled || !Array.from(products.options).some(function(option) {
+                     return option.value === id && !option.disabled;
+                 })) { syncRadarTypeProductMenu(); return; }
+                 products.value = id;
+                 onSingleSiteRadarProductChange();
+                 syncRadarTypeProductMenu();
+             }
+         }
+
+         function updateSingleSiteRadarControl() {
+             const advanced = isSingleSiteRadarAvailable();
+             syncRadarTypeProductMenu();
              syncSingleSiteRadarVisibility();
              if (!advanced && radarSingleSiteEnabled) {
                  radarSingleSiteEnabled = false;
@@ -21642,15 +21707,13 @@
              }
          }
 
-         function toggleSingleSiteRadar() {
-             const cb = document.getElementById('single-site-radar-cb');
+         function toggleSingleSiteRadar(enabled) {
              if (!isSingleSiteRadarAvailable()) {
                  radarSingleSiteEnabled = false;
-                 if (cb) cb.checked = false;
+                 syncRadarTypeProductMenu();
                  return;
              }
-             radarSingleSiteEnabled = cb ? cb.checked : !radarSingleSiteEnabled;
-             if (cb) cb.checked = radarSingleSiteEnabled;
+             radarSingleSiteEnabled = typeof enabled === 'boolean' ? enabled : !radarSingleSiteEnabled;
              if (radarSingleSiteEnabled) stopLiveRadarPlayback();
              localStorage.setItem('report_radar_single_site', radarSingleSiteEnabled ? '1' : '0');
              if (!radarSingleSiteEnabled) { singleSiteRadarTargetLocation = null; _resetSingleSiteCells(''); }
@@ -21712,7 +21775,7 @@
                  reportingRadarSite
              );
               // The selected site/product is already represented by the
-              // controls; keep the "Use Single Site" row uncluttered.
+              // timeline menu; keep the layer settings uncluttered.
               setSingleSiteRadarStatus('');
          }
 
@@ -31954,8 +32017,6 @@
             if (cb) cb.checked = false;
         }
          updateSingleSiteRadarControl();
-         const _singleSiteRadarCb = document.getElementById('single-site-radar-cb');
-         if (_singleSiteRadarCb) _singleSiteRadarCb.checked = isSingleSiteRadarAvailable() && radarSingleSiteEnabled;
         if (!alertsVisible) {
             reportingMap.removeLayer(alertPolygonLayer);
             const cb = document.getElementById('alerts-toggle-cb');
