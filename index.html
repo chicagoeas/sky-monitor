@@ -10940,6 +10940,7 @@
                 if (_myAlertGen !== alertIntervalGen ||
                     (requestSignal && requestSignal.aborted)) return false;
                 console.warn('[SkyMonitor] Direct NWS alert request failed:', alertError);
+                notifyNwsAlertOutage(alertError);
                 return await _tryInternationalAlertFallback(stack, banner, checklist);
             }
             // The active endpoint normally excludes expired alerts, but
@@ -24681,7 +24682,10 @@
             const errors = [];
             if (results[0].status === 'fulfilled') {
                 const latest = results[0].value || {};
-                if (latest.stale) errors.push('U.S. alerts using last successful feed');
+                if (latest.stale) {
+                    errors.push('U.S. alerts using last successful feed');
+                    notifyNwsAlertOutage(null);
+                }
                 const latestFeatures = Array.isArray(latest.features)
                     ? latest.features : [];
                 const latestVersion = String(latest.version || '');
@@ -24698,6 +24702,7 @@
                 }
             } else {
                 errors.push('U.S. alerts unavailable');
+                notifyNwsAlertOutage(results[0].reason);
             }
             if (results[1].status === 'fulfilled') {
                 const latest = results[1].value || {};
@@ -32616,8 +32621,16 @@
                 cache: 'no-store',
                 headers: { 'Accept': 'application/geo+json' }
             });
-            if (!response.ok) return null;
+            if (!response.ok) {
+                console.warn('[SkyMonitor] NWS API warning feed returned HTTP ' + response.status);
+                notifyNwsAlertOutage(null);
+                return null;
+            }
             const payload = await response.json();
+            if (!payload || !Array.isArray(payload.features)) {
+                notifyNwsAlertOutage(null);
+                return null;
+            }
             const out = [];
             (payload.features || []).forEach(function(feature) {
                 if (!feature || !feature.geometry) return;
@@ -32650,6 +32663,7 @@
             return out;
         } catch (error) {
             console.warn('[SkyMonitor] NWS API warning fallback failed:', error);
+            notifyNwsAlertOutage(error);
             return null;
         }
     }
@@ -34722,6 +34736,7 @@
     });
     const SITE_ERROR_MESSAGES = Object.freeze({
         'APP-500-CLIENT': 'An unexpected error occurred.',
+        'ALERT-502-NWS': 'The National Weather Service alert service is temporarily unavailable. Alerts shown may be incomplete or out of date. Please try again later.',
         'LOC-502-SEARCH': 'Location search is temporarily unavailable. Please try again later.',
         'LOC-502-PRIVACY': 'There was an error with privacy mode. Please try again.',
         'RAD-502-UPSTREAM': 'Radar data is temporarily unavailable. Please try again later.',
@@ -34822,6 +34837,20 @@
             }
         }, 15000);
         return true;
+    }
+
+    // NWS outages must always surface the bottom notice, even when a backup
+    // feed (IEM, PirateWeather, or the Worker cache) keeps something on screen.
+    // A 502 from api.weather.gov usually arrives without CORS headers, so the
+    // browser reports it as "Failed to fetch"; only skip real aborts/offline.
+    function notifyNwsAlertOutage(errorLike) {
+        try {
+            if (typeof navigator !== 'undefined' && navigator.onLine === false) return false;
+            if (errorLike && (errorLike.name === 'AbortError' || errorLike.code === 20)) return false;
+            return showSkyMonitorErrorNotice('ALERT-502-NWS');
+        } catch (e) {
+            return false;
+        }
     }
 
     function _isAbortOrNetworkFailure(errorLike) {
