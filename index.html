@@ -13171,7 +13171,114 @@
     // authoritative source has written its values. Called from every exit path of
     // fetchNWSChain so fields are never permanently hidden.
     // During auto-refresh the elements are already visible; calling this is a no-op.
+    // Station identity is independent of the provider supplying current weather.
+    // Keep it scoped to the requested location, including on local/PWS fallbacks.
+    function _stationIntelKey() {
+        return Number(lat).toFixed(4) + ',' + Number(lon).toFixed(4);
+    }
+
+    function _rememberStationIntel(name, id, elevation, office) {
+        window._nearestStationIntel = {
+            key: _stationIntelKey(), name: name || 'Station name unavailable',
+            id: id || 'Identifier unavailable', elevation: elevation || 'N/A',
+            office: office || 'N/A'
+        };
+        _paintStationIntel(window._nearestStationIntel);
+    }
+
+    function _paintStationIntel(info) {
+        var values = {
+            'meta-name': info.name, 'meta-id': info.id,
+            'meta-elev': info.elevation, 'wfo-label': info.office
+        };
+        Object.keys(values).forEach(function(id) {
+            var el = document.getElementById(id);
+            if (el) el.innerText = values[id] || 'N/A';
+        });
+        var label = document.getElementById('meta-id-label');
+        if (label) label.innerText = 'Identifier:';
+        var office = document.getElementById('wfo-label');
+        if (office && office.parentElement) office.parentElement.style.display = '';
+    }
+
+    function _ensureStationIntel(allowLookup) {
+        var key = _stationIntelKey();
+        var known = window._nearestStationIntel;
+        if (known && known.key === key) {
+            _paintStationIntel(known);
+            return Promise.resolve();
+        }
+        var country = String(window.locationCountryCode || '').toUpperCase();
+        var hasNwsCoverage = ['US', 'PR', 'GU', 'AS', 'MP', 'VI'].indexOf(country) !== -1;
+        if (window.isWaterLocation) {
+            _paintStationIntel({ name: 'No nearby official station available',
+                id: 'N/A', elevation: 'N/A', office: 'N/A' });
+            return Promise.resolve();
+        }
+        if (country && !hasNwsCoverage) {
+            // An unsuccessful international lookup is not proof no station exists.
+            _paintStationIntel({ name: 'Station details unavailable',
+                id: 'Unavailable', elevation: 'Unavailable', office: 'N/A' });
+            return Promise.resolve();
+        }
+        if (allowLookup === false) {
+            _paintStationIntel({ name: 'Station details unavailable',
+                id: 'Unavailable', elevation: 'Unavailable', office: 'Unavailable' });
+            return Promise.resolve();
+        }
+        var pending = window._stationIntelLookup;
+        if (pending && pending.key === key) return pending.promise;
+        var lookupLat = Number(lat), lookupLon = Number(lon);
+        var generation = weatherLoadGeneration;
+        var signal = window._weatherRequestController ? window._weatherRequestController.signal : undefined;
+        var options = signal ? { signal: signal } : undefined;
+        _paintStationIntel({ name: 'Looking up nearest station...',
+            id: 'Loading...', elevation: 'Loading...', office: 'Loading...' });
+        var promise = (async function() {
+            var office = 'Unavailable';
+            try {
+                // Retry metadata only, not observations: a failed weather/QC request
+                // must not prevent identifying the nearest airport (e.g. KORD).
+                var pointRes = await _weatherFetch('https://api.weather.gov/points/' +
+                    lookupLat + ',' + lookupLon, options, 15000);
+                if (!pointRes.ok) throw new Error('Station points unavailable');
+                var point = await pointRes.json();
+                var props = point.properties || {};
+                office = props.cwa || 'N/A';
+                if (!props.observationStations) throw new Error('Station list unavailable');
+                var listRes = await _weatherFetch(props.observationStations, options, 15000);
+                if (!listRes.ok) throw new Error('Station list unavailable');
+                var list = await listRes.json();
+                if (key !== _stationIntelKey() || generation !== weatherLoadGeneration) return;
+                if (!Array.isArray(list.features)) throw new Error('Invalid station list');
+                var station = list.features[0];
+                if (!station) {
+                    _paintStationIntel({ name: 'No nearby official station available',
+                        id: 'N/A', elevation: 'N/A', office: office });
+                    return;
+                }
+                var sp = station.properties || {};
+                var elev = sp.elevation && sp.elevation.value;
+                _rememberStationIntel(sp.name, sp.stationIdentifier,
+                    elev != null ? _fmtElevation(elev) : 'N/A', office);
+            } catch(e) {
+                if (key !== _stationIntelKey() || generation !== weatherLoadGeneration) return;
+                // A later successful main-chain lookup takes precedence over a failed retry.
+                var current = window._nearestStationIntel;
+                if (current && current.key === key) _paintStationIntel(current);
+                else _paintStationIntel({ name: 'Station details unavailable',
+                    id: 'Unavailable', elevation: 'Unavailable', office: office });
+            } finally {
+                if (window._stationIntelLookup && window._stationIntelLookup.promise === promise)
+                    window._stationIntelLookup = null;
+            }
+        })();
+        window._stationIntelLookup = { key: key, promise: promise };
+        return promise;
+    }
+
     function _wxReveal() {
+        _ensureStationIntel(!_isOffline);
         ['tempVal','feelsVal','windVal','humVal'].forEach(function(id) {
             var el = document.getElementById(id);
             if (el) { el.style.transition = 'none'; el.style.opacity = '1'; }
@@ -13230,13 +13337,8 @@
 
             var stationEl = document.getElementById('stationName');
             if (stationEl) stationEl.innerText = 'LOCAL OBSERVATION';
-            var metaEl = document.getElementById('meta-name');
-            if (metaEl && !pwsUsable) {
-                var modelSource = window._pwsQcTemperatureReference &&
-                    window._pwsQcTemperatureReference.source;
-                metaEl.innerText = modelSource === 'Open-Meteo'
-                    ? 'Open-Meteo API' : 'PirateWeather API';
-            }
+            // LOCAL OBSERVATION describes the weather source, not station identity.
+            _ensureStationIntel(!_isOffline);
             var wuStationEl = document.getElementById('wuStation');
             var wuLinkEl = document.getElementById('wuLink');
             if (pwsUsable && pws.stationId && wuStationEl && wuLinkEl) {
@@ -13627,6 +13729,8 @@
             station.feature.geometry.coordinates && station.feature.geometry.coordinates[2] != null
             ? _fmtElevation(Number(station.feature.geometry.coordinates[2])) : 'N/A';
         document.getElementById('stationName').title = 'Official ECCC / NAV CANADA observation';
+        _rememberStationIntel(displayName, stationCode,
+            document.getElementById('meta-elev').innerText, 'N/A');
 
         var tempF = hasTemp ? tempC * 9 / 5 + 32 : null;
         var windMph = hasWind ? windKmh * 0.621371 : null;
@@ -14056,6 +14160,8 @@
             ? _fmtElevation(stationElevM) : 'N/A';
         document.getElementById('stationName').title =
             'Official global METAR / ASOS / AWOS observation';
+        _rememberStationIntel(displayName, stationCode,
+            document.getElementById('meta-elev').innerText, 'N/A');
 
         // Match the official fallback's elevation correction used by the
         // NWS and Environment Canada chains.
@@ -14451,7 +14557,8 @@
             document.getElementById('stationName').innerText = _nwsStationName;
             document.getElementById('meta-name').innerText = _nwsStationName;
             document.getElementById('meta-id').innerText = primaryStation.properties.stationIdentifier;
-            document.getElementById('meta-elev').innerText = elevMeters ? _fmtElevation(elevMeters) : 'N/A';
+            _rememberStationIntel(_nwsStationName, primaryStation.properties.stationIdentifier,
+                elevMeters != null ? _fmtElevation(elevMeters) : 'N/A', wfo);
             // Fetch the user's location elevation for NWS obs lapse-rate correction.
             // Cached by coordinate so it refetches automatically on location changes.
             const _elevCacheKey = requestLat.toFixed(4) + ',' + requestLon.toFixed(4);
@@ -14601,18 +14708,8 @@
                 document.getElementById('conditionText').innerText = _pwLocalCondition;
                 document.getElementById('stationName').innerText = 'LOCAL OBSERVATION';
                 document.getElementById('stationName').title = '';
-                var _localMetaIdLabel = document.getElementById('meta-id-label');
-                if (_localMetaIdLabel) _localMetaIdLabel.innerText = 'Location:';
-                document.getElementById('meta-name').innerText = 'Local Observation';
-                document.getElementById('meta-id').innerText =
-                    requestLat + ', ' + requestLon;
-                document.getElementById('meta-elev').innerText =
-                    _targetElevFt != null
-                        ? _fmtElevation(_targetElevFt / 3.28084) : 'N/A';
-                var _localWfoRow = document.getElementById('wfo-label');
-                if (_localWfoRow && _localWfoRow.parentElement) {
-                    _localWfoRow.parentElement.style.display = 'none';
-                }
+                // Retain the nearest official station even when elevation QC selects PW.
+                _ensureStationIntel(false);
                 var _pwLocalIcon = (_pwLocalNow.icon
                     ? PW_ICON_MAP[_pwLocalNow.icon] : null) ||
                     _pwSummaryIcon(_pwLocalCondition,
@@ -15087,11 +15184,18 @@
             // and observations saved by a previous successful load.
             SkyDB.get(SkyDB.S.weather, 'nws_obs').then(function(c) {
                 if (!c) return;
-                document.getElementById('stationName').innerText = c.stationName || '';
-                document.getElementById('meta-id').innerText    = c.stationId   || '';
-                document.getElementById('meta-elev').innerText  = c.stationElev || '';
-                document.getElementById('wfo-label').innerText  = c.wfo         || '';
+                document.getElementById('stationName').innerText = c.stationName || 'LOCAL OBSERVATION';
+                document.getElementById('meta-id').innerText    = c.stationId   || 'Unavailable';
+                document.getElementById('meta-elev').innerText  = c.stationElev || 'Unavailable';
+                document.getElementById('wfo-label').innerText  = c.wfo         || 'Unavailable';
                 if (c.metaName) { var _mnEl = document.getElementById('meta-name'); if (_mnEl) _mnEl.innerText = c.metaName; }
+                if (c.metaName && c.stationId && c.stationId !== '--' &&
+                    !/local observation|pirateweather|open-meteo/i.test(c.metaName) &&
+                    c.stationId.indexOf(',') === -1) {
+                    _rememberStationIntel(c.metaName, c.stationId, c.stationElev, c.wfo);
+                } else {
+                    _ensureStationIntel(false);
+                }
                 if (c.condition) {
                     currentCondition = c.condition;
                     document.getElementById('conditionText').innerText = c.condition;
