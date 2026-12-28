@@ -9893,6 +9893,40 @@
         return null;
     }
 
+    // Keep the official condition text; only fill in a missing/broken image.
+    function _renderNWSObservationIcon(nwsIcon, condition) {
+        var el = document.getElementById('weatherIcon');
+        if (!el) return;
+        var pw = window.pirateCurrently || {};
+        var isNight = !!isNightAtStation;
+        var fallback = _pwSummaryIcon(String(condition || ''), isNight) ||
+            _pwSummaryIcon(String(pw.summary || ''), isNight) ||
+            _pwSummaryIcon(String(pw.icon || '').replace(/-/g, ' '), isNight);
+        var primary = typeof nwsIcon === 'string' ? nwsIcon.trim() : '';
+        if (/^(null|undefined)$/i.test(primary)) primary = '';
+        var source = primary || fallback;
+        // Clear a prior observation's error handler before assigning the new image.
+        el.onerror = null;
+        if (!source) {
+            el.removeAttribute('src');
+            el.style.display = 'none';
+            return;
+        }
+        var generation = weatherLoadGeneration;
+        if (primary && fallback && primary !== fallback) {
+            el.onerror = function() {
+                // Never let an old image failure replace a newer location/source.
+                if (generation !== weatherLoadGeneration ||
+                    el.getAttribute('src') !== primary) return;
+                el.onerror = null; // One fallback attempt, never an error loop.
+                el.src = fallback;
+                el.style.display = 'block';
+            };
+        }
+        el.src = source;
+        el.style.display = 'block';
+    }
+
     function updateUSOnlyLayerLabels() {
         var radarLabel = document.getElementById('radar-us-only');
         var alertsLabel = document.getElementById('alerts-us-only');
@@ -13178,9 +13212,17 @@
     }
 
     function _rememberStationIntel(name, id, elevation, office) {
+        name = String(name || '').trim();
+        id = String(id || '').trim();
+        if (!name && !id) {
+            var known = window._nearestStationIntel;
+            if (known && known.key === _stationIntelKey()) _paintStationIntel(known);
+            else _paintLocalObservationIntel(!_isOffline);
+            return;
+        }
         window._nearestStationIntel = {
-            key: _stationIntelKey(), name: name || 'Station name unavailable',
-            id: id || 'Identifier unavailable', elevation: elevation || 'N/A',
+            key: _stationIntelKey(), name: name || 'Official station ' + id,
+            id: id || 'N/A', elevation: elevation || 'N/A',
             office: office || 'N/A'
         };
         _paintStationIntel(window._nearestStationIntel);
@@ -13201,6 +13243,53 @@
         if (office && office.parentElement) office.parentElement.style.display = '';
     }
 
+    // When no official identity is available, show useful local-location details.
+    // This is metadata only: it never changes the selected weather provider.
+    function _paintLocalObservationIntel(allowLookup) {
+        var key = _stationIntelKey();
+        var elevation = window._userLocElevKey === key &&
+            window.userLocElevFt != null && isFinite(Number(window.userLocElevFt))
+            ? _fmtElevation(Number(window.userLocElevFt) / 3.28084) : 'N/A';
+        _paintStationIntel({ name: 'Local Observation', id: lat + ', ' + lon,
+            elevation: elevation, office: 'N/A' });
+        var label = document.getElementById('meta-id-label');
+        if (label) label.innerText = 'Location:';
+        var office = document.getElementById('wfo-label');
+        if (office && office.parentElement) office.parentElement.style.display = 'none';
+        if (elevation !== 'N/A' || allowLookup === false || _isOffline) return;
+        var pending = window._localIntelElevationLookup;
+        if (pending && pending.key === key) return;
+        var generation = weatherLoadGeneration;
+        var lookupLat = Number(lat), lookupLon = Number(lon);
+        var signal = window._weatherRequestController ? window._weatherRequestController.signal : undefined;
+        var lookup = { key: key };
+        window._localIntelElevationLookup = lookup;
+        (async function() {
+            try {
+                var res = await _weatherFetch('https://api.open-meteo.com/v1/elevation?latitude=' +
+                    lookupLat + '&longitude=' + lookupLon,
+                    signal ? { signal: signal } : undefined, 12000);
+                if (!res.ok) return;
+                var data = await res.json();
+                if (key !== _stationIntelKey() || generation !== weatherLoadGeneration) return;
+                var meters = data && data.elevation && data.elevation[0];
+                if (meters == null || !isFinite(Number(meters))) return;
+                window.userLocElevFt = Number(meters) * 3.28084;
+                window._userLocElevKey = key;
+                var known = window._nearestStationIntel;
+                var nameEl = document.getElementById('meta-name');
+                // Never overwrite an official station that arrived while elevation loaded.
+                if (!(known && known.key === key) && nameEl &&
+                    nameEl.innerText === 'Local Observation') _paintLocalObservationIntel(false);
+            } catch(e) {
+                // Coordinates remain useful even if the optional elevation lookup fails.
+            } finally {
+                if (window._localIntelElevationLookup === lookup)
+                    window._localIntelElevationLookup = null;
+            }
+        })();
+    }
+
     function _ensureStationIntel(allowLookup) {
         var key = _stationIntelKey();
         var known = window._nearestStationIntel;
@@ -13211,19 +13300,16 @@
         var country = String(window.locationCountryCode || '').toUpperCase();
         var hasNwsCoverage = ['US', 'PR', 'GU', 'AS', 'MP', 'VI'].indexOf(country) !== -1;
         if (window.isWaterLocation) {
-            _paintStationIntel({ name: 'No nearby official station available',
-                id: 'N/A', elevation: 'N/A', office: 'N/A' });
+            _paintLocalObservationIntel(allowLookup);
             return Promise.resolve();
         }
         if (country && !hasNwsCoverage) {
             // An unsuccessful international lookup is not proof no station exists.
-            _paintStationIntel({ name: 'Station details unavailable',
-                id: 'Unavailable', elevation: 'Unavailable', office: 'N/A' });
+            _paintLocalObservationIntel(allowLookup);
             return Promise.resolve();
         }
         if (allowLookup === false) {
-            _paintStationIntel({ name: 'Station details unavailable',
-                id: 'Unavailable', elevation: 'Unavailable', office: 'Unavailable' });
+            _paintLocalObservationIntel(false);
             return Promise.resolve();
         }
         var pending = window._stationIntelLookup;
@@ -13253,8 +13339,7 @@
                 if (!Array.isArray(list.features)) throw new Error('Invalid station list');
                 var station = list.features[0];
                 if (!station) {
-                    _paintStationIntel({ name: 'No nearby official station available',
-                        id: 'N/A', elevation: 'N/A', office: office });
+                    _paintLocalObservationIntel(allowLookup);
                     return;
                 }
                 var sp = station.properties || {};
@@ -13266,8 +13351,7 @@
                 // A later successful main-chain lookup takes precedence over a failed retry.
                 var current = window._nearestStationIntel;
                 if (current && current.key === key) _paintStationIntel(current);
-                else _paintStationIntel({ name: 'Station details unavailable',
-                    id: 'Unavailable', elevation: 'Unavailable', office: office });
+                else _paintLocalObservationIntel(allowLookup);
             } finally {
                 if (window._stationIntelLookup && window._stationIntelLookup.promise === promise)
                     window._stationIntelLookup = null;
@@ -14686,8 +14770,7 @@
             } else if (nwsCond) {
                 currentCondition = nwsCond;
                 document.getElementById('conditionText').innerText = nwsCond;
-                if (nwsIcon) { document.getElementById('weatherIcon').src = nwsIcon; document.getElementById('weatherIcon').style.display = 'block'; }
-                else document.getElementById('weatherIcon').style.display = 'none';
+                _renderNWSObservationIcon(nwsIcon, nwsCond);
             } else {
                 // A missing NWS description is not permission to show a
                 // different provider's condition as if it were authoritative.
