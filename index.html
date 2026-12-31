@@ -2497,6 +2497,7 @@
             border: 1px solid rgba(129,212,250,0.45); border-radius: 6px;
             background: #0f2a45; color: #4fc3f7; cursor: pointer;
         }
+        #radar-type-menu-button[hidden] { display: none; }
         #radar-type-menu-button:focus-within { outline: 2px solid #81d4fa; outline-offset: 2px; }
         #radar-type-menu-button svg { pointer-events: none; }
         #radar-type-product-menu {
@@ -4213,9 +4214,9 @@
                 <div class="historical-radar-heading">
                     <span id="historical-radar-kicker">Historical radar</span>
                     <span style="display:flex;align-items:center;gap:7px;">
-                        <label id="radar-type-menu-button" title="Radar type and product">
+                        <label id="radar-type-menu-button" title="Switch radar type or product" hidden>
                             <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M19.1 4.9a10 10 0 1 1-14.2 0"/><path d="M16.2 7.8a6 6 0 1 1-8.4 0"/><circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none"/></svg>
-                            <select id="radar-type-product-menu" aria-label="Radar type and product" onchange="onRadarTypeProductMenuChange(this.value)">
+                            <select id="radar-type-product-menu" title="Switch radar type or product" aria-label="Switch radar type or product" onchange="onRadarTypeProductMenuChange(this.value)">
                                 <optgroup label="Radar Type">
                                     <option value="type:global">Global Composite</option>
                                     <option value="type:single">Single Site</option>
@@ -21828,7 +21829,17 @@
 
          // An actual select over the icon preserves the browser's native list,
          // including its optgroup headings and keyboard/touch behavior.
+         function syncRadarTypeProductButtonVisibility() {
+             const button = document.getElementById('radar-type-menu-button');
+             if (button) {
+                 button.hidden = historicalRadarState.active || historicalRadarPending ||
+                     !!window.SKYMONITOR_HISTORICAL_RADAR_PAGE;
+                 button.title = 'Switch radar type or product';
+             }
+         }
+
          function syncRadarTypeProductMenu() {
+             syncRadarTypeProductButtonVisibility();
              const menu = document.getElementById('radar-type-product-menu');
              const products = document.getElementById('single-site-radar-product');
              const button = document.getElementById('radar-type-menu-button');
@@ -21858,8 +21869,7 @@
              const currentProduct = radarSingleSiteEnabled && products && !products.disabled && products.value;
              menu.value = currentProduct ? 'product:' + currentProduct
                  : radarSingleSiteEnabled ? 'type:single' : 'type:global';
-             if (button) button.title = radarSingleSiteEnabled
-                 ? 'Single Site — Radar type and product' : 'Global Composite — Radar type';
+             if (button) button.title = 'Switch radar type or product';
          }
 
          function onRadarTypeProductMenuChange(value) {
@@ -28496,6 +28506,7 @@
     }
 
     function _renderLiveRadarControls() {
+        syncRadarTypeProductButtonVisibility();
         // Historical mode owns this shared control; late live-layer callbacks
         // must not replace the historical timeline during playback.
         if (historicalRadarState.active) return;
@@ -30432,6 +30443,7 @@
     }
 
     function _renderHistoricalRadarControls() {
+        syncRadarTypeProductButtonVisibility();
         if (!historicalRadarState.active && liveRadarState.active) {
             _renderLiveRadarControls();
             return;
@@ -37270,46 +37282,38 @@
         });
     }
 
-    function _tropicalNWSLocalTime(value) {
-        if (!value) return '';
-        var date = new Date(value);
-        if (isNaN(date.getTime())) return '';
-        return date.toLocaleString(undefined, {
-            year: 'numeric',
-            month: '2-digit',
-            day: '2-digit',
-            hour: 'numeric',
-            minute: '2-digit',
-            timeZoneName: 'short'
-        });
+    function _tropicalNWSAlertWfoCode(properties) {
+        var props = properties || {};
+        // Alaska, Hawaii, and Guam use P-prefixed office identifiers, not K.
+        var offices = [props.wfo, props.office, props.cwa, props.forecastOffice];
+        for (var i = 0; i < offices.length; i++) {
+            var match = String(offices[i] || '').trim().toUpperCase()
+                .match(/^[KP]?([A-Z]{3})$/);
+            if (match) return match[1];
+        }
+        var parameters = props.parameters || {};
+        var vtec = Array.isArray(parameters.VTEC) ? parameters.VTEC : [parameters.VTEC];
+        for (var j = 0; j < vtec.length; j++) {
+            var vtecMatch = String(vtec[j] || '').toUpperCase()
+                .match(/(?:^|\.)[KP]([A-Z]{3})(?=\.|$)/);
+            if (vtecMatch) return vtecMatch[1];
+        }
+        var office = allOfficialAlertWfoCode(props);
+        return office !== 'NWS' ? office :
+            (props._nwsSource === 'PGUM Coastal Waters Forecast' ? 'GUM' : 'NWS');
     }
 
     function _tropicalNWSAlertReportingEntry(feature) {
-        var properties = feature && feature.properties || {};
+        var originalProperties = feature && feature.properties || {};
+        var properties = Object.assign({}, originalProperties, {
+            wfo: _tropicalNWSAlertWfoCode(originalProperties),
+            description: String(originalProperties.description || originalProperties.text || '').trim() ||
+                'The NWS did not include product text in this alert response.'
+        });
         var eventName = String(properties.event || 'NWS tropical alert');
         var color = customSkyAlertSeverityColor(properties);
         var area = String(properties.areaDesc || '').trim();
-        var sent = properties.sent ? formatReportTime(properties.sent) : '';
-        var effective = _tropicalNWSLocalTime(properties.effective || properties.onset);
-        var expires = _tropicalNWSLocalTime(properties.expires || properties.ends);
-        var headline = String(properties.headline || '').trim();
-        var description = String(properties.description || properties.text || '').trim();
-        var instruction = String(properties.instruction || '').trim();
-        var meta = area || (properties._nwsSource
-            ? 'NWS · PGUM Coastal Waters Forecast'
-            : 'National Weather Service');
-        if (expires) meta += ' · Expires ' + expires;
-        else if (sent) meta += ' · Issued ' + sent;
-        var rows = [
-            ['Area', area],
-            ['Issued', sent],
-            ['Effective', effective],
-            ['Expires', expires],
-            ['Headline', headline],
-            ['Details', description ||
-                'The NWS did not include product text in this alert response.'],
-            ['Instructions', instruction]
-        ];
+        var nowMs = Date.now();
         return {
             source: 'nws',
             color: color,
@@ -37317,10 +37321,11 @@
                 ? feature.id
                 : [eventName, properties.sent || '', area].join('|')),
             title: escapeHtml(eventName),
-            meta: escapeHtml(meta),
+            meta: allOfficialAlertPopupMeta(properties, 'US', nowMs),
+            expires: allOfficialAlertExpiryValue(properties, 'US'),
             nwsAlertProperties: properties,
             nwsEventName: eventName,
-            detail: reportingPopupDetailRows(rows),
+            detail: allOfficialAlertPopupDetail(properties, 'US', nowMs, !!(feature && feature.geometry)),
             tropicalSourceFeature: feature
         };
     }
