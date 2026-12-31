@@ -21041,6 +21041,32 @@
             }
             break;
         }
+        // Some SPS bulletins have neither an AT-time narrative nor an
+        // ellipsis headline. Strip their human-readable preamble too, but
+        // only when an issuer and a complete issuance timestamp confirm it.
+        const isIssuedTime = function(line) {
+            return /^\d{1,4}(?::\d{2})?\s*(?:AM|PM)\s+[A-Z]{2,5}\s+(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\s+[A-Za-z]{3}\s+\d{1,2}\s+\d{4}$/i.test(line.trim());
+        };
+        const issuerIndex = lines.slice(0, 8).findIndex(function(line) {
+            return /^(?:National Weather Service|NWS)\b/i.test(line.trim());
+        });
+        if (issuerIndex >= 0) {
+            let issuedIndex = -1;
+            for (let i = issuerIndex + 1; i < Math.min(lines.length, issuerIndex + 6); i++) {
+                if (isIssuedTime(lines[i])) { issuedIndex = i; break; }
+            }
+            if (issuedIndex >= 0) {
+                lines.splice(0, issuedIndex + 1);
+                removed = true;
+                while (lines.length && !lines[0].trim()) lines.shift();
+                // County/zone routing, wrapped area names, and their repeated
+                // timestamp are metadata, not the public alert narrative.
+                if (lines.length && /^[A-Z]{2}[CZ](?:\d{3}|ALL)[->]/.test(lines[0].trim())) {
+                    const areaTimeIndex = lines.slice(0, 40).findIndex(isIssuedTime);
+                    if (areaTimeIndex >= 0) lines.splice(0, areaTimeIndex + 1);
+                }
+            }
+        }
         return removed ? lines.join('\n').trim() : String(rawText || '');
     }
 
