@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
     <title>SkyMonitor</title>
     <script>
         // Informational pages use this same document so Cloudflare Pages can
@@ -2550,6 +2550,24 @@
             width: auto;
             height: auto;
             will-change: auto;
+        }
+        @media (hover: none) and (pointer: coarse) {
+            #map-settings-panel {
+                box-sizing: border-box;
+                max-height: calc(100vh - 80px);
+                max-height: calc(100dvh - 80px);
+                overflow-y: auto;
+                overscroll-behavior-y: contain;
+                -webkit-overflow-scrolling: touch;
+                touch-action: pan-y pinch-zoom;
+            }
+        }
+        html.ios-webkit #map-settings-panel {
+            box-sizing: border-box;
+            overflow-y: auto;
+            overscroll-behavior-y: contain;
+            -webkit-overflow-scrolling: touch;
+            touch-action: pan-y pinch-zoom;
         }
         /* Keep mobile controls in a stable layer above moving map tiles.
            Isolate each map so tile panes cannot cover sibling buttons. */
@@ -21572,12 +21590,51 @@
         syncRoadConditionsLegend();
     }
 
+    function syncMapSettingsViewport() {
+        const panel = document.getElementById('map-settings-panel');
+        if (!panel) return;
+        const mobile = !!window.SKYMONITOR_IOS_WEBKIT ||
+            window.matchMedia('(hover: none) and (pointer: coarse)').matches;
+        if (!mobile) {
+            panel.style.removeProperty('max-height');
+            return;
+        }
+        if (panel.style.display === 'none' || !panel.getClientRects().length) return;
+        const viewport = window.visualViewport;
+        const height = viewport ? viewport.height : window.innerHeight;
+        const bottom = (viewport ? viewport.offsetTop : 0) + height;
+        const top = panel.getBoundingClientRect().top;
+        // Pinch zoom shrinks the visual viewport, not CSS vh/dvh units.
+        // Scroll only when the panel's contents exceed the visible space.
+        const available = Math.max(48, Math.min(height - 24, bottom - top - 12));
+        panel.style.maxHeight = Math.floor(available) + 'px';
+    }
+
+    (function installMapSettingsViewportUpdates() {
+        let pending = false;
+        function schedule() {
+            if (pending) return;
+            pending = true;
+            window.requestAnimationFrame(function() {
+                pending = false;
+                syncMapSettingsViewport();
+            });
+        }
+        window.addEventListener('resize', schedule, { passive: true });
+        window.addEventListener('scroll', schedule, { passive: true });
+        if (window.visualViewport) {
+            window.visualViewport.addEventListener('resize', schedule, { passive: true });
+            window.visualViewport.addEventListener('scroll', schedule, { passive: true });
+        }
+    })();
+
     function toggleMapSettings() {
         const panel = document.getElementById('map-settings-panel');
         const btn = document.getElementById('map-settings-btn');
         if (!panel) return;
         const open = panel.style.display === 'none' || panel.style.display === '';
         panel.style.display = open ? 'block' : 'none';
+        if (open) syncMapSettingsViewport();
         if (btn) btn.style.background = open ? 'rgba(79,195,247,0.35)' : 'rgba(79,195,247,0.15)';
         localStorage.setItem('report_map_settings_open', open ? '1' : '0');
         ensureReportPinMarker();
@@ -32379,6 +32436,7 @@
         const _settingsPanel = document.getElementById('map-settings-panel');
         if (_settingsPanel && localStorage.getItem('report_map_settings_open') === '1') {
             _settingsPanel.style.display = 'block';
+            syncMapSettingsViewport();
         }
         // Restore persisted states for show-older-reports and privacy-mode
         const _showOlderCb = document.getElementById('show-older-reports');
