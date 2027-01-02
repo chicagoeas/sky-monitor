@@ -13,6 +13,12 @@
             var historicalRadarPage = path === '/radar/historical';
             var tropicalRadarPage = path === '/radar/tropical';
             var radarPage = path === '/radar' || historicalRadarPage;
+            // Apply the saved preference before the fullscreen controls paint.
+            try {
+                if (localStorage.getItem('skymonitor_reporting_map_ui_hidden') === 'true') {
+                    document.documentElement.classList.add('reporting-map-ui-hidden');
+                }
+            } catch (e) {}
             window.SKYMONITOR_INFO_PAGE = infoPage;
             window.SKYMONITOR_RADAR_PAGE = radarPage;
             window.SKYMONITOR_HISTORICAL_RADAR_PAGE = historicalRadarPage;
@@ -3210,6 +3216,29 @@
             display: block;
         }
 
+        /* Hide only the requested fullscreen controls, never the header or credits. */
+        html.radar-route.reporting-map-ui-hidden #reporting-map .leaflet-control-zoom,
+        html.radar-route.reporting-map-ui-hidden #reporting-map .map-location-search,
+        html.radar-route.reporting-map-ui-hidden #historical-radar-controls,
+        html.radar-route.reporting-map-ui-hidden #reporting-map-find-me {
+            display: none !important;
+        }
+        html.radar-route.reporting-map-ui-hidden #reporting-map-title {
+            white-space: normal;
+            overflow: visible;
+            line-height: 1.15;
+        }
+        #reporting-map-show-ui {
+            white-space: nowrap;
+            color: inherit;
+            text-decoration: underline;
+            cursor: pointer;
+        }
+        #reporting-map-show-ui:focus-visible {
+            outline: 2px solid var(--primary, #4fc3f7);
+            outline-offset: 2px;
+        }
+
         #reporting-map .leaflet-touch .map-location-search {
             left: 64px;
             width: min(280px, calc(100% - 86px));
@@ -4506,7 +4535,7 @@
                         Leaflet | &copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap</a> contributors &copy; <a href="https://carto.com/attributions" target="_blank" rel="noopener noreferrer">CARTO</a>, Radar: <a href="https://librewxr.net/" target="_blank" rel="noopener noreferrer">LibreWXR</a>
                     </div>
                 </div>
-                <button onclick="findMeReporting()" style="background:rgba(79,195,247,0.15); border:1px solid var(--primary); color:var(--primary); padding:4px 10px; border-radius:6px; font-size:0.72em; cursor:pointer;">&#128205; Find Me</button>
+                <button id="reporting-map-find-me" onclick="findMeReporting()" style="background:rgba(79,195,247,0.15); border:1px solid var(--primary); color:var(--primary); padding:4px 10px; border-radius:6px; font-size:0.72em; cursor:pointer;">&#128205; Find Me</button>
             </div>
         </div>
 
@@ -31274,6 +31303,7 @@
     }
 
     function fitReportingMapTitle() {
+        if (window.syncReportingMapUiTitle) window.syncReportingMapUiTitle();
         const title = document.getElementById('reporting-map-title');
         if (!title || !title.isConnected || !title.clientWidth) return;
 
@@ -41115,6 +41145,77 @@
         if(t && t.id && /^(dashboard|reporting-tab|reporting-map-card)$/.test(t.id) && t.scrollTop) t.scrollTop=0;
     }
     document.addEventListener('scroll',reset,true);
+})();
+</script>
+<script>
+// Fullscreen map chrome preference. Radar layers and playback remain unchanged.
+(function () {
+    var storageKey = 'skymonitor_reporting_map_ui_hidden';
+    var root = document.documentElement;
+    var uiHidden = root.classList.contains('reporting-map-ui-hidden');
+    var title = document.getElementById('reporting-map-title');
+    var visibleTitle = title ? title.textContent : 'LIVE REPORTING MAP';
+
+    window.syncReportingMapUiTitle = function () {
+        if (!title) return;
+        var showLink = title.querySelector('#reporting-map-show-ui');
+        // Existing live/historical transitions can replace the title text.
+        if (!showLink) visibleTitle = title.textContent;
+        if (uiHidden && root.classList.contains('radar-route')) {
+            if (!showLink) {
+                title.textContent = 'LIVE REPORTING MAP - UI hidden ';
+                showLink = document.createElement('a');
+                showLink.id = 'reporting-map-show-ui';
+                showLink.href = '#';
+                showLink.textContent = '(show)';
+                showLink.setAttribute('aria-label', 'Show map UI');
+                showLink.addEventListener('click', function (event) {
+                    event.preventDefault();
+                    setUiHidden(false);
+                });
+                title.appendChild(showLink);
+            }
+        } else if (showLink) {
+            title.textContent = visibleTitle;
+        }
+    };
+
+    function syncUi() {
+        window.syncReportingMapUiTitle();
+        if (typeof window.fitReportingMapTitle === 'function') {
+            window.fitReportingMapTitle();
+        }
+    }
+
+    function setUiHidden(hidden) {
+        uiHidden = !!hidden;
+        root.classList.toggle('reporting-map-ui-hidden', uiHidden);
+        try { localStorage.setItem(storageKey, String(uiHidden)); } catch (e) {}
+        // Move keyboard focus out of controls that have just been hidden.
+        var focused = document.activeElement;
+        var focusWasHidden = uiHidden && focused && focused.closest && focused.closest(
+            '#reporting-map .leaflet-control-zoom, #reporting-map .map-location-search, ' +
+            '#historical-radar-controls, #reporting-map-find-me'
+        );
+        syncUi();
+        if (focusWasHidden) {
+            var showLink = document.getElementById('reporting-map-show-ui');
+            if (showLink) showLink.focus();
+        }
+    }
+
+    document.addEventListener('keydown', function (event) {
+        if (!root.classList.contains('radar-route') || !event.ctrlKey ||
+            event.altKey || event.metaKey || event.key.toLowerCase() !== 'h') return;
+        event.preventDefault(); // Override the browser's History shortcut here only.
+        if (event.repeat) return;
+        setUiHidden(!uiHidden);
+        if (uiHidden) window.alert('UI hidden. Press Ctrl + H again to show UI again.');
+    }, true);
+
+    // In-app fullscreen entry/exit changes the root class without reloading.
+    new MutationObserver(syncUi).observe(root, { attributes: true, attributeFilter: ['class'] });
+    syncUi();
 })();
 </script>
 </html>
