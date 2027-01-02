@@ -4910,15 +4910,20 @@
     // lookup until the reporting map has finished loading.
     const CUSTOM_SKY_DEEP_LINK_ID =
         new URLSearchParams(window.location.search).get('alert')?.trim() || '';
-    // NWR archive links identify an official NWS warning by its VTEC and
+    // NWR archive links identify an official NWS alert by its VTEC and
     // include the issuance time for a matching historical radar frame.
     const NWS_RADAR_DEEP_LINK_VTEC =
         new URLSearchParams(window.location.search).get('nwsVtec')?.trim() || '';
     const NWS_RADAR_DEEP_LINK_AT =
         new URLSearchParams(window.location.search).get('nwsAt')?.trim() || '';
+    // NWS statements and other non-VTEC products can link by their official
+    // api.weather.gov alert identifier instead of inventing a VTEC event.
+    const NWS_RADAR_DEEP_LINK_ID =
+        new URLSearchParams(window.location.search).get('nwsId')?.trim() || '';
+    const HAS_NWS_RADAR_DEEP_LINK = !!(NWS_RADAR_DEEP_LINK_VTEC || NWS_RADAR_DEEP_LINK_ID);
     function nwsVtecIssuedTimeMs(value) {
         const match = String(value || '').match(/\.(\d{6})T(\d{4})Z-/);
-        if (!match) return 0;
+        if (!match || match[1] === '000000') return 0;
         const yearPart = Number(match[1].slice(0, 2));
         const year = yearPart >= 70 ? 1900 + yearPart : 2000 + yearPart;
         const month = Number(match[1].slice(2, 4)) - 1;
@@ -4936,7 +4941,7 @@
         (NWS_RADAR_DEEP_LINK_AT ? Date.parse(NWS_RADAR_DEEP_LINK_AT) : NaN) ||
         nwsVtecIssuedTimeMs(NWS_RADAR_DEEP_LINK_VTEC);
     function customSkyDeepLinkOwnsReportingViewport() {
-        return (!!CUSTOM_SKY_DEEP_LINK_ID || !!NWS_RADAR_DEEP_LINK_VTEC) &&
+        return (!!CUSTOM_SKY_DEEP_LINK_ID || HAS_NWS_RADAR_DEEP_LINK) &&
             !!window.SKYMONITOR_RADAR_PAGE &&
             !reportingMapManualRefresh;
     }
@@ -7151,7 +7156,7 @@
             // target alert/time context, so do not interrupt it with the
             // generic date picker. The clock button still opens it normally.
             if (window.SKYMONITOR_HISTORICAL_RADAR_PAGE &&
-                !CUSTOM_SKY_DEEP_LINK_ID && !NWS_RADAR_DEEP_LINK_VTEC) {
+                !CUSTOM_SKY_DEEP_LINK_ID && !HAS_NWS_RADAR_DEEP_LINK) {
                 setTimeout(function() { openHistoricalRadarPicker(); }, 180);
             }
             if (window._pendingCustomSkyMDKey) {
@@ -18804,7 +18809,7 @@
     let radarSingleSiteProduct = localStorage.getItem('report_radar_product') || '';
     let radarSingleSiteProductFamily =
         localStorage.getItem('report_radar_product_family') || '';
-    let alertsVisible = NWS_RADAR_DEEP_LINK_VTEC
+    let alertsVisible = HAS_NWS_RADAR_DEEP_LINK
         ? true
         : localStorage.getItem('report_alerts_on') !== '0';
     let allOfficialAlertsVisible =
@@ -31442,7 +31447,7 @@
                     }
                 }
                 if (historicalRoute && !historicalRadarState.active &&
-                    !CUSTOM_SKY_DEEP_LINK_ID && !NWS_RADAR_DEEP_LINK_VTEC) {
+                    !CUSTOM_SKY_DEEP_LINK_ID && !HAS_NWS_RADAR_DEEP_LINK) {
                     openHistoricalRadarPicker();
                 }
             }, 80);
@@ -32855,15 +32860,15 @@
         if (!match) return null;
         // Continuation VTECs commonly use 000000T0000Z as the start time.
         // In that case, take the year from the end timestamp instead.
-        const startYearPart = Number(match[5].slice(0, 2));
-        const endYearPart = Number(match[6].slice(0, 2));
-        const yearPart = startYearPart || endYearPart;
+        const yearStamp = match[5] === '000000T0000Z' ? match[6] : match[5];
+        const yearPart = Number(yearStamp.slice(0, 2));
         return {
             wfo: normalizeNwsRadarWfo(match[1]),
             phenomena: match[2].toUpperCase(),
             significance: match[3].toUpperCase(),
             eventid: match[4].padStart(4, '0'),
-            year: yearPart ? (yearPart >= 70 ? 1900 + yearPart : 2000 + yearPart) : 0
+            year: yearStamp === '000000T0000Z' ? 0
+                : (yearPart >= 70 ? 1900 + yearPart : 2000 + yearPart)
         };
     }
 
@@ -32928,12 +32933,18 @@
     }
 
     function nwsRadarAlertMatchesDeepLink(props) {
+        if (!props) return false;
+        if (NWS_RADAR_DEEP_LINK_ID) {
+            const wantedId = nwsRadarOfficialAlertId(NWS_RADAR_DEEP_LINK_ID);
+            return !!wantedId && [props.id, props['@id'], props.product_identifier]
+                .some(function(value) { return nwsRadarOfficialAlertId(value) === wantedId; });
+        }
         const wanted = parseNwsRadarVtecIdentity(NWS_RADAR_DEEP_LINK_VTEC);
-        if (!wanted || !props) return false;
+        if (!wanted) return false;
 
         const vtecValues = [];
-        const parameters = props.parameters || {};
-        [props.VTEC, props.vtec, parameters.VTEC].forEach(function(value) {
+        const parameters = props.parameters || props.Parameters || {};
+        [props.VTEC, props.vtec, parameters.VTEC, parameters.vtec].forEach(function(value) {
             if (typeof value === 'string' && value.trim()) vtecValues.push(value.trim());
             else if (Array.isArray(value)) {
                 value.forEach(function(item) {
@@ -33034,24 +33045,28 @@
     }
 
     function openDeepLinkedNwsRadarAlert() {
-        if (!NWS_RADAR_DEEP_LINK_VTEC || nwsRadarDeepLinkHandled ||
+        if (!HAS_NWS_RADAR_DEEP_LINK || nwsRadarDeepLinkHandled ||
             !reportingMap || !window.L || !alertPolygonLayer) return false;
         const entry = reportingPopupEntries.find(function(item) {
             return item.source === 'nws' &&
                 nwsRadarAlertMatchesDeepLink(item.nwsAlertProperties);
         });
-        if (!entry || !entry.layer || !entry.layer.getBounds) return false;
-        const bounds = entry.layer.getBounds();
-        if (!bounds.isValid()) return false;
+        if (!entry) return false;
+        const bounds = entry.layer && entry.layer.getBounds ? entry.layer.getBounds() : null;
+        if (bounds && !bounds.isValid()) return false;
+        if (!bounds && !entry._nwsDeepLinkWithoutGeometry) return false;
 
         nwsRadarDeepLinkHandled = true;
-        _targetSingleSiteRadarForAlert(bounds);
+        if (bounds) _targetSingleSiteRadarForAlert(bounds);
         alertsVisible = true;
         localStorage.setItem('report_alerts_on', '1');
         const toggle = document.getElementById('alerts-toggle-cb');
         if (toggle) toggle.checked = true;
         if (!reportingMap.hasLayer(alertPolygonLayer)) alertPolygonLayer.addTo(reportingMap);
-        if (entry.layer.setStyle) {
+        if (entry.isAllOfficialAlert && entry.layer && !alertPolygonLayer.hasLayer(entry.layer)) {
+            entry.layer.addTo(alertPolygonLayer);
+        }
+        if (entry.layer && entry.layer.setStyle) {
             entry.layer.setStyle({
                 color: entry.color || '#ffffff',
                 fillColor: entry.color || '#ffffff',
@@ -33061,17 +33076,203 @@
             });
             if (entry.layer.bringToFront) entry.layer.bringToFront();
         }
-        reportingMap.fitBounds(bounds, {
+        if (bounds) reportingMap.fitBounds(bounds, {
             padding: [30, 30],
             maxZoom: 11,
             animate: false
         });
         if (RADAR_DEEP_LINK_ALERT_BOX_OPEN) {
             setTimeout(function() {
-                openReportingPopup(entry, bounds.getCenter(), entry);
+                openReportingPopup(entry, bounds ? bounds.getCenter() : reportingMap.getCenter(), entry);
             }, 120);
         }
         return true;
+    }
+
+
+    function nwsRadarOfficialAlertId(value) {
+        const raw = String(value || '').trim();
+        if (!raw) return '';
+        if (/^https?:/i.test(raw)) {
+            try {
+                const url = new URL(raw);
+                if (url.origin !== 'https://api.weather.gov' || url.search || url.hash ||
+                    url.username || url.password || !/^\/alerts\/[^/]+$/.test(url.pathname)) return '';
+                const id = decodeURIComponent(url.pathname.slice('/alerts/'.length));
+                return id === 'active' || id.includes('/') ? '' : id;
+            } catch (error) { return ''; }
+        }
+        return raw.includes('/') || raw === 'active' ? '' : raw;
+    }
+
+    // Products can contain several unrelated alerts. Keep only segments with
+    // the requested event, not the first winter/marine/fire alert in the text.
+    function nwsRadarVtecProductText(text, wanted) {
+        const raw = String(text || '').replace(/\r/g, '');
+        const parts = raw.split(/\n\s*\$\$\s*(?:\n|$)/);
+        const selected = parts.filter(function(part) {
+            const codes = part.match(/\/[A-Z]\.[A-Z]{3}\.[A-Z0-9]{3,4}\.[A-Z]{2}\.[A-Z]\.\d{1,4}\.\d{6}T\d{4}Z-\d{6}T\d{4}Z\//gi) || [];
+            return codes.some(function(code) {
+                const found = parseNwsRadarVtecIdentity(code);
+                return found && found.wfo === wanted.wfo && found.phenomena === wanted.phenomena &&
+                    found.significance === wanted.significance && found.eventid === wanted.eventid &&
+                    (!found.year || found.year === wanted.year);
+            });
+        });
+        if (!selected.length) return '';
+        const issuer = raw.match(/^(?:National Weather Service|NWS)\b[^\n]*/im);
+        return (issuer && !selected[0].includes(issuer[0]) ? issuer[0] + '\n\n' : '') + selected.join('\n\n');
+    }
+
+    let nwsRadarDeepLinkLoadPromise = null;
+    async function loadDeepLinkedNwsRadarAlert(timestampMs) {
+        if (!HAS_NWS_RADAR_DEEP_LINK || reportingMapManualRefresh || !reportingMap ||
+            !window.L || !alertPolygonLayer) return false;
+        // Already-drawn short-fused alerts keep their original fast path.
+        if (openDeepLinkedNwsRadarAlert()) return true;
+        if (nwsRadarDeepLinkHandled && reportingPopupEntries.some(function(entry) {
+            return entry.source === 'nws' && nwsRadarAlertMatchesDeepLink(entry.nwsAlertProperties);
+        })) return true;
+        if (nwsRadarDeepLinkLoadPromise) return nwsRadarDeepLinkLoadPromise;
+        const frameMs = Number(timestampMs) || 0;
+        const stillCurrent = function() {
+            return !reportingMapManualRefresh && reportingFrameMatches(frameMs);
+        };
+        nwsRadarDeepLinkLoadPromise = (async function() {
+            let feature = null;
+            let archived = false;
+            let archiveTimeMs = 0;
+            if (!reportingFrameIsPast() || NWS_RADAR_DEEP_LINK_ID) {
+                if (NWS_RADAR_DEEP_LINK_ID) {
+                    const id = nwsRadarOfficialAlertId(NWS_RADAR_DEEP_LINK_ID);
+                    if (!id) return false;
+                    const result = await fetchAllOfficialAlertJson(
+                        'https://api.weather.gov/alerts/' + encodeURIComponent(id),
+                        { headers: { 'Accept': 'application/geo+json' } },
+                        ALL_OFFICIAL_ALERT_REQUEST_TIMEOUT_MS
+                    );
+                    if (result.response.ok && result.payload &&
+                        nwsRadarAlertMatchesDeepLink(result.payload.properties) &&
+                        String(result.payload.properties.status || '').toLowerCase() === 'actual') {
+                        feature = result.payload;
+                    }
+                } else {
+                    // Fetch only NWS; do not enable the all-alerts switch or
+                    // fetch/enable Canadian alerts to open an American link.
+                    try {
+                        const feed = await _fetchAllNwsAlertFeatures();
+                        feature = (feed.features || []).find(function(item) {
+                            return nwsRadarAlertMatchesDeepLink(item.properties);
+                        });
+                    } catch (error) {
+                        console.warn('[SkyMonitor] NWS live deep-link feed unavailable; trying archive:', error);
+                    }
+                }
+            }
+            if (!stillCurrent()) return false;
+            if (!feature && !NWS_RADAR_DEEP_LINK_ID) {
+                const wanted = parseNwsRadarVtecIdentity(NWS_RADAR_DEEP_LINK_VTEC);
+                if (!wanted || !wanted.year) return false;
+                const query = new URLSearchParams({ year: wanted.year, wfo: wanted.wfo,
+                    phenomena: wanted.phenomena, significance: wanted.significance,
+                    etn: Number(wanted.eventid) }).toString();
+                const result = await fetchAllOfficialAlertJson(
+                    'https://mesonet.agron.iastate.edu/json/vtec_event.py?' + query,
+                    { headers: { 'Accept': 'application/json' } }, ALL_OFFICIAL_ALERT_REQUEST_TIMEOUT_MS
+                );
+                const payload = result.payload;
+                if (!result.response.ok || !payload || !payload.event_exists) return false;
+                archiveTimeMs = reportingFrameIsPast() ? frameMs :
+                    (NWS_RADAR_DEEP_LINK_TIME_MS || Date.parse(payload.report && payload.report.valid));
+                if (!Number.isFinite(archiveTimeMs)) return false;
+                const product = [payload.report].concat(payload.svs || []).filter(function(item) {
+                    return item && Date.parse(item.valid) <= archiveTimeMs &&
+                        nwsRadarVtecProductText(item.text, wanted);
+                }).sort(function(a, b) { return Date.parse(b.valid) - Date.parse(a.valid); })[0];
+                if (!product) return false;
+                const text = nwsRadarVtecProductText(product.text, wanted);
+                const headlines = Array.from(text.matchAll(/^\s*\.{3}([\s\S]*?)\.{3}/gm));
+                const headline = headlines[headlines.length - 1];
+                const eventName = headline ? headline[1].replace(/\s+/g, ' ').trim()
+                    .split(/\s+(?:IN EFFECT|REMAINS|NOW IN EFFECT|UNTIL|FROM|HAS BEEN|IS IN EFFECT)\b/i)[0]
+                    .toLowerCase().replace(/\b\w/g, function(c) { return c.toUpperCase(); }) :
+                    wanted.phenomena + ' ' + ({ W: 'Warning', A: 'Watch', Y: 'Advisory', S: 'Statement', F: 'Forecast', O: 'Outlook' }[wanted.significance] || 'Alert');
+                const geometryResult = await fetchAllOfficialAlertJson(
+                    'https://mesonet.agron.iastate.edu/geojson/vtec_event.py?' + query,
+                    { headers: { 'Accept': 'application/geo+json' } }, ALL_OFFICIAL_ALERT_REQUEST_TIMEOUT_MS
+                );
+                const geometries = geometryResult.response.ok && geometryResult.payload &&
+                    (geometryResult.payload.features || []).map(function(item) { return item.geometry; }).filter(Boolean);
+                if (!geometries || !geometries.length) return false;
+                const sections = _historicalNwsTextSections(text);
+                feature = { type: 'Feature', geometry: { type: 'GeometryCollection', geometries: geometries },
+                    properties: { wfo: wanted.wfo, year: wanted.year, phenomena: wanted.phenomena,
+                        significance: wanted.significance, eventid: Number(wanted.eventid),
+                        VTEC: [NWS_RADAR_DEEP_LINK_VTEC], event: eventName,
+                        sent: product.valid, issue: product.valid, effective: payload.utc_issue,
+                        expires: payload.utc_expire, product_id: product.product_id,
+                        areaDesc: nwsAreaFromIemUgcs(payload.ugcs),
+                        description: sections.description, instruction: sections.instructions,
+                        senderName: sections.issuer } };
+                archived = true;
+            }
+            if (!feature || !stillCurrent()) return false;
+            const props = feature.properties || {};
+            if (!archived && reportingFrameIsPast()) {
+                const issuedMs = Date.parse(props.sent || props.issue || props.effective);
+                const expiresMs = Date.parse(props.ends || props.expires || props.expire);
+                // Watches/advisories are visible once issued, even when the
+                // hazard onset/effective time is later than the radar frame.
+                if ((Number.isFinite(issuedMs) && issuedMs > frameMs) ||
+                    (Number.isFinite(expiresMs) && expiresMs <= frameMs)) return false;
+            }
+            if (!archived && !reportingFrameIsPast() &&
+                isInactiveNwsAlertProperties(props, Date.now())) {
+                archiveTimeMs = NWS_RADAR_DEEP_LINK_TIME_MS || Date.parse(props.sent || props.effective);
+                archived = true;
+            }
+            if (archived && !reportingFrameIsPast()) {
+                if (!(archiveTimeMs >= HISTORICAL_RADAR_EARLIEST_MS && archiveTimeMs < Date.now())) return false;
+                activateOnDemandHistoricalRadar(archiveTimeMs);
+                // The historical load will re-resolve against its own frame.
+                return false;
+            }
+            if (!feature.geometry) {
+                const tokens = _allOfficialAlertZoneUrls(feature);
+                await fetchAllOfficialAlertZoneShapes(tokens, null);
+                const geometries = tokens.map(function(token) {
+                    return allOfficialAlertZoneGeometryCache.get(token);
+                }).filter(Boolean);
+                if (geometries.length) feature = Object.assign({}, feature, {
+                    geometry: { type: 'GeometryCollection', geometries: geometries }
+                });
+                else if (tokens.length) return false; // Retry missing boundaries; do not claim success.
+            }
+            if (!stillCurrent()) return false;
+            const eventName = props.event || props.type || 'NWS Alert';
+            const color = _allOfficialAlertColor(feature, eventName, 'US');
+            const layer = feature.geometry ? window.L.geoJSON(feature, { style: {
+                color: color, fillColor: color, weight: reportingAlertBoundaryWeight(eventName),
+                opacity: 0.95, fillOpacity: 0.2
+            } }) : null;
+            const entry = { source: 'nws', _nwsDeepLink: true, archived: archived,
+                _nwsDeepLinkWithoutGeometry: !layer, isPolygon: !!layer, color: color,
+                nwsAlertProperties: props, nwsEventName: eventName,
+                popupKey: props.id || props.product_id || NWS_RADAR_DEEP_LINK_VTEC,
+                title: escapeHtml(eventName),
+                meta: allOfficialAlertPopupMeta(props, 'US', frameMs || Date.now()),
+                detail: allOfficialAlertPopupDetail(props, 'US', frameMs || Date.now(), !!feature.geometry) };
+            if (layer) {
+                registerReportingPopup(layer, entry);
+                layer.addTo(alertPolygonLayer);
+            } else reportingPopupEntries.push(entry);
+            nwsRadarDeepLinkHandled = false;
+            return openDeepLinkedNwsRadarAlert();
+        })().catch(function(error) {
+            console.warn('[SkyMonitor] NWS deep-link lookup failed:', error);
+            return false;
+        }).finally(function() { nwsRadarDeepLinkLoadPromise = null; });
+        return nwsRadarDeepLinkLoadPromise;
     }
 
     async function loadHistoricalNwsAlerts(timestampMs, L_ref, requestId) {
@@ -33399,6 +33600,8 @@
             loadHistoricalSpsAlerts(timestampMs, L_ref, requestId)
         ]);
         if (requestId !== historicalRadarRequestId || !reportingFrameMatches(timestampMs)) return;
+        await loadDeepLinkedNwsRadarAlert(timestampMs);
+        if (requestId !== historicalRadarRequestId || !reportingFrameMatches(timestampMs)) return;
         _markHistoricalRadarLoadingPart('alerts', loadToken);
         // Custom-alert history contains every overlapping revision. Only the
         // revision valid at the selected frame is painted.
@@ -33540,7 +33743,7 @@
         const liveLayer = alertPolygonLayer;
         const liveEntries = reportingPopupEntries;
         const previous = liveEntries.filter(function(entry) {
-            return !entry.isAllOfficialAlert && matchesFeed(entry);
+            return !entry.isAllOfficialAlert && !entry._nwsDeepLink && matchesFeed(entry);
         });
         const stagedLayer = window.L.layerGroup();
         let stagedEntries;
@@ -33843,6 +34046,7 @@
             console.warn('[SkyMonitor] Custom alerts failed:', error);
         }
 
+        await loadDeepLinkedNwsRadarAlert(frameTimestampMs);
         await mapReportsPromise;
         if (allOfficialAlertsVisible) {
             await loadAllOfficialAlertsForMap();
@@ -41061,7 +41265,7 @@
                         linkedHistoricalTime >= HISTORICAL_RADAR_EARLIEST_MS &&
                         linkedHistoricalTime < Date.now();
                     if (window.SKYMONITOR_HISTORICAL_RADAR_PAGE &&
-                        NWS_RADAR_DEEP_LINK_VTEC && linkedHistoricalTimeValid) {
+                        HAS_NWS_RADAR_DEEP_LINK && linkedHistoricalTimeValid) {
                         activateOnDemandHistoricalRadar(linkedHistoricalTime);
                     }
                     loadReportingMapData();
@@ -41072,7 +41276,7 @@
                 // controls once the map is open.
                 if (window.SKYMONITOR_HISTORICAL_RADAR_PAGE &&
                     !CUSTOM_SKY_DEEP_LINK_ID &&
-                    !(NWS_RADAR_DEEP_LINK_VTEC &&
+                    !(HAS_NWS_RADAR_DEEP_LINK &&
                         isFinite(NWS_RADAR_DEEP_LINK_TIME_MS) &&
                         NWS_RADAR_DEEP_LINK_TIME_MS >= HISTORICAL_RADAR_EARLIEST_MS &&
                         NWS_RADAR_DEEP_LINK_TIME_MS < Date.now())) {
